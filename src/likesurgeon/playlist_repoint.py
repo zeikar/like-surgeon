@@ -25,6 +25,7 @@ from .diagnosis import (
     DIAGNOSIS_KIND_PLAYLISTS,
     ISSUE_PLAYLIST_RELINKED,
     carry_over_skipped,
+    item_artists,
     same_recording_text,
 )
 from .models import Diagnosis, DiagnosisItem, Snapshot, SnapshotItem
@@ -113,7 +114,7 @@ def report_only_cause(pair: PlaylistPair, metadata: dict[str, CanonicalMetadata]
         return "no videos.list metadata for A"
     if b_meta is None:
         return "no videos.list metadata for B"
-    if not pair_passes_sanity(a_meta, b_meta):
+    if not pair_passes_sanity(a_meta, b_meta, item_artists(pair.b)):
         return "same-recording check failed"
     return None
 
@@ -126,13 +127,14 @@ def _reason(pair: PlaylistPair, cause: str | None, metadata: dict[str, Canonical
     # A dead row can lack a video id; it then has no metadata either.
     a_meta = metadata.get(pair.a.video_id or "")
     b_meta = metadata.get(pair.b.video_id or "")
-    sanity = a_meta is not None and b_meta is not None and pair_passes_sanity(a_meta, b_meta)
+    b_artists = item_artists(pair.b)
+    sanity = pair_passes_sanity(a_meta, b_meta, b_artists)
     parts = [
         f"playlist {pair.playlist.playlist_title!r}, position {pair.a.position + 1}",
         f"A={_describe(pair.a.video_id, pair.a.title)}",
         f"unavailable: {pair.a.unavailable_reason or 'unknown'}",
         f"B={_describe(pair.b.video_id, pair.b.title)}",
-        f"same recording: {same_recording_text(sanity, a_meta, b_meta)}",
+        f"same recording: {same_recording_text(sanity, a_meta, b_meta, b_artists)}",
     ]
     if cause:
         parts.append(f"report-only: {cause}")

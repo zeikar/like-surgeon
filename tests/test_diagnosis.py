@@ -317,6 +317,22 @@ def test_pair_is_report_only_without_metadata_or_sanity_or_known_availability(se
     assert "report-only: availability unknown" in unknown.reason
 
 
+def test_pair_by_another_performer_is_report_only(session: Session):
+    # The LM entries of ``_aligned`` are credited to "X".
+    _, _, _, _, res = _aligned(session, ["a1", "A", "a3"], ["a1", "B", "a3"])
+    b = _meta("B", channel_id="UC2")
+    [cover] = build_alignment_items(1, res, metadata={"A": _meta("A", "Song / Y"), "B": b})
+    assert (cover.issue_type, cover.confidence) == (ISSUE_RENDERED_AS_OTHER, 0.5)
+    assert (
+        "same-recording check: failed, \u03940s, different channel, titles overlap, "
+        "performers of B not found on A: X; report-only: same-recording check failed"
+    ) in cover.reason
+
+    [same] = build_alignment_items(1, res, metadata={"A": _meta("A", "Song / X"), "B": b})
+    assert same.confidence == 1.0
+    assert "different channel, titles overlap, same performers" in same.reason
+
+
 def test_unbacked_lm_entry_is_reported_on_the_lm_track(session: Session):
     # Two LM entries between anchors but one LL video: gap can't be pinned down.
     _, _, ll, lm, res = _aligned(session, ["a1", "A", "a3"], ["a1", "B1", "B2", "a3"])

@@ -231,6 +231,26 @@ def _classify_status(
     return VideoStatus(is_available=True, reason=None)
 
 
+# "Composer: X", "Composer, Lyricist: X", "Music  Publisher: X" …
+_WRITER_LINE_RE = re.compile(
+    r"^[^:\n]*(?:compos|lyric|arrang|writ|author|produc|publish)[^:\n]*:(.+)$",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _credited_performers(description: str) -> str:
+    """The names in an auto-generated track's credit line (second paragraph,
+    ``Title · Artist · Composer``) that aren't also listed as its writers or
+    producers: a cover credits the original's songwriter there. Empty for any
+    other upload, whose free text may name an artist it only covers."""
+    paragraphs = description.split("\n\n")
+    if not description.startswith("Provided to YouTube by") or len(paragraphs) < 2:
+        return ""
+    writers = {name.strip().casefold() for name in _WRITER_LINE_RE.findall(description)}
+    names = paragraphs[1].split(" · ")[1:]
+    return " · ".join(n for n in names if n.strip().casefold() not in writers)
+
+
 def disambiguate_video_status(status: VideoStatus, *, snippet_title: str) -> VideoStatus:
     """Stage-2 disambiguator for `missing_from_videos_list` placeholders.
 
@@ -762,6 +782,8 @@ class YouTubeClient:
                     title=title,
                     channel_id=channel_id,
                     duration_seconds=duration,
+                    channel_title=snippet.get("channelTitle", ""),
+                    credits=_credited_performers(snippet.get("description", "")),
                 )
         return result
 

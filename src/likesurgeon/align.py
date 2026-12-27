@@ -22,6 +22,7 @@ shown twice is how a shadow like behind B shows up.
 
 from __future__ import annotations
 
+import re
 from bisect import bisect_left
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -200,12 +201,51 @@ def align(ll: Sequence[_LLItem], lm: Sequence[_LMItem]) -> AlignmentResult:
 # Duration tolerance between A and B for a write-eligible pair, in seconds.
 _DURATION_TOLERANCE = 3
 
+# Marks an upload as someone's cover. No \b: "夜明けcover" is one too.
+_COVER_RE = re.compile(
+    r"(?<![a-z])(?:cover(?:s|ed)?|karaoke)(?![a-z])"
+    r"|歌ってみ|歌いました|してみた|弾いてみ|弾き語り|カバー|カヴァー|커버|불러|翻唱"
+)
 
-def pair_passes_sanity(a_meta: CanonicalMetadata | None, b_meta: CanonicalMetadata | None) -> bool:
+
+def performers_cause(
+    a_meta: CanonicalMetadata, b_meta: CanonicalMetadata, b_artists: Sequence[str]
+) -> str | None:
+    """``None`` if A names every performer B is credited to (``b_artists``, from
+    YT Music), else what is missing.
+
+    By name, unlike ``canonicalize.performers_cause``: a YouTube upload has no
+    artist ids. A's channel and credit line always count. Its title doesn't
+    when it has a cover marker beyond B's own title, since it then usually
+    names the original artist. A name spelled differently on the two sides doesn't match, which
+    leaves the pair report-only.
+    """
+    a_title, b_title = normalize_for_match(a_meta.title), normalize_for_match(b_meta.title)
+    named = [normalize_for_match(a_meta.channel_title), normalize_for_match(a_meta.credits)]
+    if not _COVER_RE.search(a_title.replace(b_title, "")):
+        named.append(a_title)
+    text = "\n".join(named)
+    names = [(name, normalize_for_match(name)) for name in b_artists if name.strip()]
+    if not names:
+        return "no performer credited on B"
+    missing = [
+        name
+        for name, key in names
+        if not re.search(rf"(?<![a-z0-9]){re.escape(key)}(?![a-z0-9])", text)
+    ]
+    return f"performers of B not found on A: {', '.join(missing)}" if missing else None
+
+
+def pair_passes_sanity(
+    a_meta: CanonicalMetadata | None,
+    b_meta: CanonicalMetadata | None,
+    b_artists: Sequence[str],
+) -> bool:
     """Whether an aligned A → B pair looks like the same recording (spec §3.3).
 
-    Order alone decides the pairing; this ``videos.list`` check only guards
-    the writes. Missing metadata fails, so the pair stays report-only.
+    Order alone decides the pairing; this check only guards the writes: close
+    durations, and the same channel or else overlapping titles and the same
+    performers. Missing metadata fails, so the pair stays report-only.
     """
     if a_meta is None or b_meta is None:
         return False
@@ -215,4 +255,6 @@ def pair_passes_sanity(a_meta: CanonicalMetadata | None, b_meta: CanonicalMetada
         return True
     a_title = normalize_for_match(a_meta.title)
     b_title = normalize_for_match(b_meta.title)
-    return bool(a_title and b_title) and (a_title in b_title or b_title in a_title)
+    if not (a_title and b_title) or not (a_title in b_title or b_title in a_title):
+        return False
+    return performers_cause(a_meta, b_meta, b_artists) is None
