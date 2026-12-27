@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from .align import AlignmentResult, LMBacking, pair_passes_sanity
+from .align import AlignmentResult, LMBacking, pair_passes_sanity, performers_cause
 from .compare import CanonicalMetadata
 from .drift import DriftFinding
 from .models import Diagnosis, DiagnosisItem, Snapshot, SnapshotItem
@@ -103,8 +105,15 @@ def _availability_text(item: SnapshotItem) -> str:
     return f"unavailable: {item.unavailable_reason}" if item.unavailable_reason else "unavailable"
 
 
+def item_artists(item: SnapshotItem) -> list[str]:
+    return json.loads(item.artists) if item.artists else []
+
+
 def same_recording_text(
-    sanity: bool, a_meta: CanonicalMetadata | None, b_meta: CanonicalMetadata | None
+    sanity: bool,
+    a_meta: CanonicalMetadata | None,
+    b_meta: CanonicalMetadata | None,
+    b_artists: Sequence[str],
 ) -> str:
     if a_meta is None or b_meta is None:
         return "no videos.list metadata"
@@ -116,6 +125,7 @@ def same_recording_text(
         a_title, b_title = normalize_for_match(a_meta.title), normalize_for_match(b_meta.title)
         overlap = bool(a_title and b_title) and (a_title in b_title or b_title in a_title)
         parts.append("titles overlap" if overlap else "titles differ")
+        parts.append(performers_cause(a_meta, b_meta, b_artists) or "same performers")
     return f"{'passed' if sanity else 'failed'}, {', '.join(parts)}"
 
 
@@ -128,7 +138,7 @@ def _alignment_pair_reason(
     check_gates: bool,
 ) -> str:
     a, lm = b.ll_item, b.lm_item
-    check = same_recording_text(sanity, a_meta, b_meta)
+    check = same_recording_text(sanity, a_meta, b_meta, item_artists(lm))
     missing = a_meta is None or b_meta is None
     if not check_gates:
         verdict = "report-only: availability unknown" if a.is_available is None else None
@@ -205,7 +215,7 @@ def build_alignment_items(
             a, lm = b.ll_item, b.lm_item
             a_meta = metadata.get(a.video_id)
             b_meta = metadata.get(lm.video_id)
-            sanity = pair_passes_sanity(a_meta, b_meta)
+            sanity = pair_passes_sanity(a_meta, b_meta, item_artists(lm))
             # B already liked on YouTube wins over relinked: the fix is then
             # removing A, not re-pointing it.
             if lm.video_id in ll_ids:

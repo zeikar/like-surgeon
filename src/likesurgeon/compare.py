@@ -66,3 +66,6 @@ class CanonicalMetadata:
     title: str
     channel_id: str
     duration_seconds: int
+    channel_title: str = ""
+    # An auto-generated track's credited names minus its writers, " · "-joined; else empty.
+    credits: str = ""

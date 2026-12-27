@@ -18,7 +18,7 @@ Confidence 1.0 is write-eligible; 0.5 is report-only, and the reason says which 
 - B is also on the playlist's YouTube side (YT Music shows B twice)
 - YT Music shows B other than once
 - no `videos.list` metadata for A, or for B
-- the same-recording check fails (duration within ±3 s and same channel or overlapping titles)
+- the same-recording check fails (duration within ±3 s and the same channel, or overlapping titles and the same performers; [ll-lm-alignment.md](ll-lm-alignment.md) §3)
 
 Dead items that never become findings are counted in the report: ones YT Music shows as themselves, and ones it doesn't place (deleted and private items sit in unequal gaps, as does any gap alignment can't pair). Real-account numbers from the first run: 35 playlists, 199 dead items, 45 findings of which 43 are write-eligible (2 have B already on the YouTube side), 28 dead items shown as themselves, 126 not placed. All 45 had a region-blocked A.
 

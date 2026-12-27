@@ -216,6 +216,15 @@ def test_report_only_cause_failed_same_recording_check(session: Session):
     assert report_only_cause(pair, meta) == "same-recording check failed"
 
 
+def test_report_only_cause_b_by_another_performer(session: Session):
+    b1 = {**_track("b1"), "artists": [{"name": "Mio"}]}
+    pair = _one_pair(session, [_track("v1"), b1, _track("v3")], _YOUTUBE)
+    b_meta = _meta("b1", channel="UC2")
+    cover = {"a1": _meta("a1", "Song / Yui"), "b1": b_meta}
+    assert report_only_cause(pair, cover) == "same-recording check failed"
+    assert report_only_cause(pair, {"a1": _meta("a1", "Song / Mio"), "b1": b_meta}) is None
+
+
 def test_report_only_cause_missing_metadata(session: Session):
     pair = _one_pair(session, _TRACKS, _YOUTUBE)
     assert report_only_cause(pair, {"b1": _meta("b1")}) == "no videos.list metadata for A"

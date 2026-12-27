@@ -189,41 +189,112 @@ def test_gap_containing_an_lm_entry_without_video_id_is_not_paired():
     assert res.ambiguous_ll == frozenset({1, 2})
 
 
-def _meta(title: str, channel_id: str = "UC1", duration_seconds: int = 200) -> CanonicalMetadata:
+def _meta(
+    title: str,
+    channel_id: str = "UC1",
+    duration_seconds: int = 200,
+    channel_title: str = "",
+    credits: str = "",
+) -> CanonicalMetadata:
     return CanonicalMetadata(
-        video_id="x", title=title, channel_id=channel_id, duration_seconds=duration_seconds
+        video_id="x",
+        title=title,
+        channel_id=channel_id,
+        duration_seconds=duration_seconds,
+        channel_title=channel_title,
+        credits=credits,
     )
 
 
 def test_sanity_accepts_duration_within_three_seconds_on_same_channel():
     assert pair_passes_sanity(
-        _meta("Song", duration_seconds=200), _meta("Other", duration_seconds=203)
+        _meta("Song", duration_seconds=200), _meta("Other", duration_seconds=203), []
     )
 
 
 def test_sanity_rejects_duration_four_seconds_apart():
     assert not pair_passes_sanity(
-        _meta("Song", duration_seconds=200), _meta("Song", duration_seconds=204)
+        _meta("Song", duration_seconds=200), _meta("Song", duration_seconds=204), []
     )
 
 
 def test_sanity_accepts_different_channel_when_one_title_contains_the_other():
     # Containment only holds after normalization (casefold), in either direction.
-    a = _meta("Yume no Uta (Official Music Video)", channel_id="UC_label")
-    b = _meta("YUME NO UTA", channel_id="UC_topic")
-    assert pair_passes_sanity(a, b)
-    assert pair_passes_sanity(b, a)
+    a = _meta("Yume no Uta (Official Music Video)", channel_id="UC_label", channel_title="Mio")
+    b = _meta("YUME NO UTA", channel_id="UC_topic", channel_title="Mio - Topic")
+    assert pair_passes_sanity(a, b, ["Mio"])
+    assert pair_passes_sanity(b, a, ["Mio"])
 
 
 def test_sanity_rejects_different_channel_and_unrelated_titles():
-    assert not pair_passes_sanity(_meta("Song A", "UC1"), _meta("Song B", "UC2"))
+    a = _meta("Song A", "UC1", channel_title="Mio")
+    assert not pair_passes_sanity(a, _meta("Song B", "UC2"), ["Mio"])
 
 
 def test_sanity_rejects_empty_title_containment():
-    assert not pair_passes_sanity(_meta("", "UC1"), _meta("Song", "UC2"))
+    a = _meta("", "UC1", channel_title="Mio")
+    assert not pair_passes_sanity(a, _meta("Song", "UC2"), ["Mio"])
 
 
 def test_sanity_rejects_missing_metadata():
-    assert not pair_passes_sanity(None, _meta("Song"))
-    assert not pair_passes_sanity(_meta("Song"), None)
-    assert not pair_passes_sanity(None, None)
+    assert not pair_passes_sanity(None, _meta("Song"), [])
+    assert not pair_passes_sanity(_meta("Song"), None, [])
+    assert not pair_passes_sanity(None, None, [])
+
+
+def _other_channel_passes(a: CanonicalMetadata, b_title: str, *b_artists: str) -> bool:
+    return pair_passes_sanity(a, _meta(b_title, "UC_topic"), b_artists)
+
+
+def test_sanity_rejects_a_cover_shown_as_the_original():
+    # Real pair: same song, 1 s apart, other singer.
+    a = _meta("「リトライ☆ランデヴー」を歌ってみた＊ななひら", channel_title="ななひら / Nanahira")
+    assert not _other_channel_passes(a, "リトライ☆ランデヴー", "にゃ～たん(CV:村川梨衣)")
+
+
+def test_sanity_accepts_performer_named_in_title_channel_or_credits():
+    in_title = _meta("わたしがヒロインなら／HoneyWorks feat. MiiNA", channel_title="HoneyWorks")
+    assert _other_channel_passes(in_title, "わたしがヒロインなら", "MiiNA")
+    in_channel = _meta("Song (MV)", channel_title="ｍｉｗａ OFFICIAL")  # fullwidth
+    assert _other_channel_passes(in_channel, "Song", "miwa")
+    in_credits = _meta("Song", channel_title="Release - Topic", credits="Lobo")
+    assert _other_channel_passes(in_credits, "Song - Reimagined", "Lobo")
+
+
+def test_sanity_needs_every_performer_of_b():
+    # Two duets of one song share a singer, a title and a length.
+    a = _meta("The Prayer - Dion & Bocelli", channel_title="Dion")
+    assert _other_channel_passes(a, "The Prayer", "Dion", "Bocelli")
+    assert not _other_channel_passes(a, "The Prayer", "Fischer", "Bocelli")
+
+
+def test_sanity_rejects_b_without_named_performers():
+    a = _meta("Song", channel_title="Mio")
+    assert not _other_channel_passes(a, "Song")
+    assert not _other_channel_passes(a, "Song", " ")
+
+
+def test_sanity_matches_performer_names_as_whole_words():
+    a = _meta("Song", channel_title="Premium Sound")
+    assert not _other_channel_passes(a, "Song", "IU")
+    assert _other_channel_passes(_meta("IU - Song"), "Song", "IU")
+
+
+def test_sanity_ignores_the_original_artist_named_in_a_cover_title():
+    a = _meta("ぎゅっと。／もさを。 covered by かぴ", channel_title="かぴ")
+    assert not _other_channel_passes(a, "ぎゅっと。", "もさを。")
+    # The cover's own audio track: its singer owns the channel.
+    assert _other_channel_passes(a, "ぎゅっと。", "かぴ")
+    # Both are marked as covers, so the title names count again.
+    label = _meta("Song / Mio (Cover)", channel_title="Some Label")
+    assert _other_channel_passes(label, "Song / Mio (Cover)", "Mio")
+    assert not _other_channel_passes(label, "Song", "Mio")
+    for title in ("【歌ってみました】Song / Mio", "Mio Song カヴァー", "Song - Mio (Covers)"):
+        assert not _other_channel_passes(_meta(title, channel_title="Yui"), "Song", "Mio")
+    # A marker that belongs to the song's own title doesn't make B a cover, or A.
+    own = "恋してみた"
+    marked = _meta(f"{own} / Mio covered by Yui", channel_title="Yui")
+    assert not _other_channel_passes(marked, own, "Mio")
+    assert _other_channel_passes(_meta(f"{own} / Mio"), own, "Mio")
+    # "cover" inside another word is no marker.
+    assert _other_channel_passes(_meta("Discover / Mio"), "Discover", "Mio")
