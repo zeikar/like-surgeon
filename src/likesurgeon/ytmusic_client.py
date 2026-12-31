@@ -23,6 +23,11 @@ from ytmusicapi.exceptions import YTMusicServerError
 
 from .fileio import write_private_text
 
+# The YT Music setting that hides likes made outside YT Music, as its English
+# settings page names it, and its language-independent id.
+YOUTUBE_LIKES_SETTING = "Show your liked music from YouTube"
+_YOUTUBE_LIKES_SETTING_ID = "MUSIC_SHOW_YT_LIKES"
+
 
 class AuthFileMissingError(FileNotFoundError):
     """Raised when no usable auth file exists yet."""
@@ -303,6 +308,25 @@ def parse_account_menu(response: Any) -> str:
     )
 
 
+def parse_shows_youtube_likes(response: Any) -> bool:
+    """``YOUTUBE_LIKES_SETTING`` in a raw ``account/get_setting`` response (True:
+    on, the default). Raises ``UnexpectedResponseError`` when it isn't there,
+    e.g. signed out."""
+    try:
+        for category in response["items"]:
+            for item in category["settingCategoryCollectionRenderer"]["items"]:
+                toggle = item.get("settingBooleanRenderer", {})
+                if toggle.get("itemId") == _YOUTUBE_LIKES_SETTING_ID:
+                    if isinstance(toggle.get("enabled"), bool):
+                        return toggle["enabled"]
+                    raise TypeError("the setting has no on/off value")
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise UnexpectedResponseError(
+            f"unexpected YT Music settings response ({type(exc).__name__}: {exc})"
+        ) from exc
+    raise UnexpectedResponseError(f"YT Music's settings don't list {_YOUTUBE_LIKES_SETTING_ID}")
+
+
 def _account_identity(client: YTMusic) -> str:
     """See ``YTMusicClient.account_identity``. Reads the menu raw because
     ``get_account_info`` doesn't return the email."""
@@ -517,6 +541,15 @@ class YTMusicClient:
             if browser is None or account is None or target is None:
                 raise
             return self._refresh_and_request(browser, account, target, request, exc)
+
+    def shows_youtube_likes(self) -> bool:
+        """Whether Liked songs includes likes made outside YT Music, the Data
+        API's among them (``YOUTUBE_LIKES_SETTING``). Raises
+        ``AuthFileMissingError`` or ``UnexpectedResponseError`` when it can't be
+        read. Doesn't refresh cookies: call it after a read that does."""
+        client = self._build()
+        response = _read(lambda: client._send_request("account/get_setting", {}), "settings")
+        return parse_shows_youtube_likes(response)
 
     def account_identity(self) -> str:
         """The signed-in account's channel handle, or ``<email sha256>|name``

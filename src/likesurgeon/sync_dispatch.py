@@ -7,19 +7,22 @@ YT Music Liked songs (LM) renders YouTube likes, so unliking A removes
 whatever LM entry A backs — with a wrong pair, an unrelated song. Each unlike
 that was sent is therefore followed by one LM-wide check (repoint: LM
 unchanged; unlike_shadow: one B fewer) and, if LM doesn't look as expected, a
-re-like of A. An A that still reads liked after its unlike is re-liked before
-the check, so an unlike landing late can't win unnoticed. An A whose re-like
-can't be confirmed is reported in ``ExecResult.left_unliked``.
+re-like of A. A repoint first checks that B's like added its own entry: when
+YT Music hides likes made outside it, B's like doesn't show, and neither would
+a re-like of A, so A is only unliked once B shows. An A that still reads liked
+after its unlike is re-liked before the check, so an unlike landing late can't
+win unnoticed. An A whose re-like can't be confirmed is reported in
+``ExecResult.left_unliked``.
 
 Each action first reads A's rating (A must still be liked — the user may have
 unliked it since the scan) and, for a repoint, B's (B must not be liked yet);
 a stale finding is skipped without writes. A repoint that leaves A liked after
 B's like may have landed (A restored, A's unlike rejected by the quota, B's
-like erroring or unconfirmed) attempts to undo B's like; a B whose undo fails
-or can't be confirmed is reported in ``ExecResult.left_liked``. Any action that needs a
-restore, successful or not, or whose B undo fails stops the run: a mismatch
-means an order-derived pair was wrong, and later pairs of the same diagnosis
-may be too.
+like erroring, unconfirmed or not shown) attempts to undo B's like; a B whose
+undo fails or can't be confirmed is reported in ``ExecResult.left_liked``. Any
+action that needs a restore, successful or not, whose B isn't shown or whose B
+undo fails stops the run: a mismatch means an order-derived pair was wrong, or
+that YT Music hides our likes, and either may hold for later pairs too.
 
 A ``relike`` (an ``unrendered_music`` finding: a like YT Music doesn't show)
 unlikes A and likes it again so YT Music re-evaluates it, trying the like
@@ -50,7 +53,7 @@ Invariants:
   * ``DiagnosisItem.status`` flips to ``"applied"`` only when every call for
     the action succeeded and the LM check passed — for a relike, a re-like
     that is retried and then confirmed still counts. ``"skipped"`` is terminal:
-    B's like didn't land, a precheck didn't hold, A's like was restored
+    B's like didn't land or isn't shown, a precheck didn't hold, A's like was restored
     (the unlike didn't take, or the LM check failed), or a re-liked video
     YT Music still doesn't show — a retry would repeat it
     (``likesurgeon unskip`` re-opens one). Anything else stays ``"open"``.
@@ -77,7 +80,12 @@ from sqlalchemy.orm import Session
 from .models import DiagnosisItem, SyncAttempt
 from .sync import PlannedAction, SkipRecord
 from .youtube_client import YouTubeClient, YouTubeQuotaExceededError, YouTubeWriteError
-from .ytmusic_client import AuthFileMissingError, UnexpectedResponseError, YTMusicClient
+from .ytmusic_client import (
+    YOUTUBE_LIKES_SETTING,
+    AuthFileMissingError,
+    UnexpectedResponseError,
+    YTMusicClient,
+)
 
 _DispatchOutcome = Literal["applied", "skipped", "failed"]
 _RateResult = Literal["ok", "error", "quota"]
@@ -93,7 +101,7 @@ _LM_DIFF_SHOWN = 6
 QUOTA_REJECTED = "not sent, YouTube quota exhausted"
 
 # ``ExecResult.aborted`` when a B like this run made couldn't be undone (sync's
-# repoint or canonicalize's repoint flow).
+# repoint or canonicalize's repoint flow) and no other stop reason was set.
 ROLLBACK_STOP = (
     "a B like couldn't be undone, so the account differs from the diagnosis — "
     "unlike B by hand, then re-scan both sources and re-run compare-likes"
@@ -103,6 +111,14 @@ ROLLBACK_STOP = (
 RESTORED_STOP = (
     "an action needed A re-liked, so the diagnosis' pairs can't be trusted — "
     "re-scan both sources and re-run compare-likes"
+)
+
+# ``ExecResult.aborted`` when B's like didn't add an entry to LM; A was left alone.
+B_NOT_SHOWN_STOP = (
+    "YT Music liked songs didn't change by exactly one more B after B was liked, so A was left "
+    f'alone. If "{YOUTUBE_LIKES_SETTING}" is off in YT Music\'s settings, likes '
+    "made on YouTube stay hidden there: turn it on and `likesurgeon unskip` the finding. "
+    "Re-scan both sources and re-run the report before applying more"
 )
 
 # ``ExecResult.aborted`` after a relike that didn't end in a known state.
@@ -139,12 +155,12 @@ class ExecResult:
     left_unliked: tuple[str, ...] = ()
     # Why the run stopped early: YT Music liked songs couldn't be read, an
     # action was restored (the diagnosis' pairs can't be trusted any more, or
-    # for canonicalize ``CANONICALIZE_STOP``), or a relike didn't go as
-    # planned (``RELIKE_STOP``).
+    # for canonicalize ``CANONICALIZE_STOP``), B's like wasn't shown
+    # (``B_NOT_SHOWN_STOP``), or a relike didn't go as planned (``RELIKE_STOP``).
     aborted: str | None = None
     # Videos a repoint of this run liked on YouTube (B) that stayed liked or
     # may have: the undo failed or couldn't be confirmed (A restored, A's unlike
-    # rejected, or B's like erroring). An unintended like, not a lost song;
+    # rejected, B's like erroring or not shown). An unintended like, not a lost song;
     # the user unlikes them by hand.
     left_liked: tuple[str, ...] = ()
 
@@ -241,8 +257,8 @@ def _lm_diff(base: _LM, other: _LM) -> str:
 
 
 def _unconfirmed(read: bool | None) -> _DispatchOutcome:
-    """Outcome when B's like isn't confirmed: retried next run if the read
-    failed (None), terminal if B reads not liked."""
+    """Outcome when B's like isn't confirmed or shown: retried next run if the
+    read failed (None), terminal if B reads not liked or LM doesn't show it."""
     return "failed" if read is None else "skipped"
 
 
@@ -468,10 +484,10 @@ class _SyncRun:
     def _like_b_then_unlike_a(
         self, item_id: int, a: str, b: str, before: _LM, *, prefix: str, expected: _LM
     ) -> _DispatchOutcome:
-        """Like B, confirm it, then unlike A and check LM against ``expected``
-        (rows ``{prefix}_like``, ``{prefix}_verify``, ``{prefix}_unlike``,
-        ``{prefix}_unlike_verify``). Whenever A stays liked after B's like may
-        have landed, B's like is undone."""
+        """Like B, confirm it and that LM shows it, then unlike A and check LM
+        against ``expected`` (rows ``{prefix}_like``, ``{prefix}_verify``,
+        ``{prefix}_b_shown``, ``{prefix}_unlike``, ``{prefix}_unlike_verify``).
+        Whenever A stays liked after B's like may have landed, B's like is undone."""
         rated = self._rate(item_id, f"{prefix}_like", b, "like")
         if rated == "quota":
             return "failed"  # nothing was sent
@@ -487,6 +503,13 @@ class _SyncRun:
             if liked is None:
                 self._undo_b_like(item_id, b, prefix)  # unread: B may be liked
             return _unconfirmed(liked)
+        with_b = before + Counter([b])
+        shown = self._b_is_shown(item_id, f"{prefix}_b_shown", before, with_b)
+        if not shown:
+            # Before the undo: a failed one is reported in ``left_liked`` anyway.
+            self.aborted = self.aborted or B_NOT_SHOWN_STOP
+            self._undo_b_like(item_id, b, prefix)
+            return _unconfirmed(shown)
         self.unlike_rejected = False
         restored_before = self.restored
         outcome = self._unlike_and_check(
@@ -496,12 +519,26 @@ class _SyncRun:
             verify_kind=f"{prefix}_unlike_verify",
             before=before,
             expected=expected,
-            # B's own like adds an entry while A still shows.
-            still_liked=before + Counter([b]),
+            still_liked=with_b,
         )
         if self.restored > restored_before or self.unlike_rejected:
             self._undo_b_like(item_id, b, prefix)
         return outcome
+
+    def _b_is_shown(self, item_id: int, kind: str, before: _LM, with_b: _LM) -> bool | None:
+        """Whether LM gained B's own entry and nothing else (None if unreadable)
+        while A is still liked. Its row isn't an ``lm_check``: that kind settles
+        A's stranded state, and A hasn't been unliked yet."""
+        after = self._lm_after(item_id, lambda lm: lm == with_b, kind=kind)
+        if after is None:
+            return None
+        diff = _lm_diff(before, after)
+        if after == with_b:
+            self._record(item_id, kind, "applied", f"as expected: {diff}")
+            return True
+        expected = _lm_diff(before, with_b)
+        self._record(item_id, kind, "failed", f"expected {expected}, got {diff} ({_RECHECKED})")
+        return False
 
     def _unlike_and_check(
         self,
@@ -668,7 +705,7 @@ class _SyncRun:
     def _undo_b_like(self, item_id: int, b: str, prefix: str) -> None:
         """Try to unlike a B this run may have liked while A stays liked
         (``{prefix}_rollback`` / ``{prefix}_rollback_verify``) — after A's restore,
-        after A's unlike was quota-rejected, or after B's like errored. A failure
+        after A's unlike was quota-rejected, or after B's like errored or wasn't shown. A failure
         doesn't change the action's outcome (A is liked either way), but B is
         reported in ``left_liked`` and the run stops."""
         if (

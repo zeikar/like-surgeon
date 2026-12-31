@@ -65,7 +65,7 @@ Just want a backup? `auth ytmusic`, `scan ytmusic` and `export` are enough — n
 | `rendered_as_other` | A isn't known to be unavailable (usually a playable MV or fan upload) but YT Music shows B | repoint with `--include-playable`, if A is known to play |
 | `shadow_duplicate` | A is shown as B while B is also liked, so B appears twice | **unlike A**; a playable A only with `--include-playable` |
 | `dead_unrendered` | A is unavailable and not shown in YT Music at all | report only — [clean up by hand](https://github.com/zeikar/like-surgeon#dead-likes) |
-| `unrendered_music` | A plays fine and looks like music, but isn't shown in YT Music | **`relike`** with `--relike-unrendered` (off by default) |
+| `unrendered_music` | A plays fine and looks like music, but isn't shown in YT Music ([check this setting](https://github.com/zeikar/like-surgeon#caveats) first) | **`relike`** with `--relike-unrendered` (off by default) |
 | `unbacked_lm_entry` | a YT Music entry with no like that can be pinned behind it | report only |
 | `metadata_drift` | a title or artist changed between two scans | report only |
 
@@ -169,11 +169,11 @@ likesurgeon skip 812 813                # keep sync off findings #812 and #813 (
 
 | Action | For | Steps | Quota (`videos.rate` 50 units, `getRating` 1) |
 |---|---|---|---|
-| repoint | `relinked`; `rendered_as_other` with `--include-playable` | confirm A still liked and B not yet liked, like B, confirm, unlike A, confirm, full Liked songs check | 104 units |
+| repoint | `relinked`; `rendered_as_other` with `--include-playable` | confirm A still liked and B not yet liked, like B, confirm, check that Liked songs shows it, unlike A, confirm, full Liked songs check | 104 units |
 | unlike_shadow | `shadow_duplicate` (A unavailable, or playable with `--include-playable`) | confirm B liked and shown ≥2×, confirm A still liked, unlike A, confirm, full Liked songs check | 53 units |
 | relike | `unrendered_music`, with `--relike-unrendered` | confirm A liked, unlike A, confirm, like A, confirm, full Liked songs check | 103 units |
 
-**Check and restore.** After each unlike `sync` reads the whole Liked songs list again: a repoint expects it unchanged, an unlike_shadow expects one B fewer (B still shown). On a mismatch it re-reads once after 15 s; if it still differs, A is re-liked and confirmed, because unliking a wrongly paired A would otherwise silently drop an unrelated song. A `relike` expects nothing removed and at most one entry added (one 15 s re-read if nothing was added): one added is `applied`, none is `skipped`; it never restores, and "Sync stops early when" below lists what stops the run. For a repoint, the B like it added is undone whenever A stays liked after B's like may have landed (after a restore, when the quota rejects A's unlike, or when B's like errors but landed). A restore (~51 units) and a B undo (~51 units) aren't in the plan's estimate. The default daily YouTube quota is 10,000 units; the plan warns above that, and `--limit` slices a run.
+**Check and restore.** A repoint first reads Liked songs after liking B: if B didn't show up as one more entry, B's like is undone, A is left alone and the run stops. After each unlike `sync` reads the whole Liked songs list again: a repoint expects it unchanged, an unlike_shadow expects one B fewer (B still shown). On a mismatch it re-reads once after 15 s; if it still differs, A is re-liked and confirmed, because unliking a wrongly paired A would otherwise silently drop an unrelated song. A `relike` expects nothing removed and at most one entry added (one 15 s re-read if nothing was added): one added is `applied`, none is `skipped`; it never restores, and "Sync stops early when" below lists what stops the run. For a repoint, the B like it added is undone whenever A stays liked after B's like may have landed (when B isn't shown, after a restore, when the quota rejects A's unlike, or when B's like errors but landed). A restore (~51 units) and a B undo (~51 units) aren't in the plan's estimate. The default daily YouTube quota is 10,000 units; the plan warns above that, and `--limit` slices a run.
 
 `--include-playable` is off by default: it removes a real like you made (an official MV, a fan upload) so that YT Music shows only the audio track. Keep individual findings out with `skip`.
 
@@ -188,7 +188,7 @@ likesurgeon skip 812 813                # keep sync off findings #812 and #813 (
 
 #### State model
 
-- `skipped` is terminal until you run `likesurgeon unskip <id>`: a finding becomes `skipped` when B's like didn't land, a precheck failed, A was restored, a video re-liked by `relike` still isn't shown in YT Music, or you ran `skip`.
+- `skipped` is terminal until you run `likesurgeon unskip <id>`: a finding becomes `skipped` when B's like didn't land or YT Music didn't show it, a precheck failed, A was restored, a video re-liked by `relike` still isn't shown in YT Music, or you ran `skip`.
 - `skipped` carries over to later diagnoses: each `compare-likes` copies it onto the matching new finding.
 
 #### When sync refuses or stops
@@ -200,11 +200,12 @@ Sync refuses (exit 1) when:
 
 Sync stops early when:
 - YT Music Liked songs can't be read (no baseline to check against),
+- YT Music didn't show the like a repoint just put on B (A is untouched),
 - an action had to be restored, or a repoint's B like couldn't be confirmed undone (the diagnosis' pairs can't be trusted),
 - a `relike` went wrong: Liked songs lost an entry or gained more than one, or its unlike or re-like couldn't be confirmed (A is re-liked if possible), or
 - YouTube's daily quota runs out.
 
-The run exits non-zero if any action failed or it stopped early on an unreadable Liked songs list, after a restore, after an unconfirmed B undo, or after a `relike` went wrong.
+The run exits non-zero if any action failed or it stopped early on an unreadable Liked songs list, on a B that YT Music doesn't show, after a restore, after an unconfirmed B undo, or after a `relike` went wrong.
 
 ### 6. Canonicalize (tidy up releases and duplicates)
 
@@ -225,12 +226,12 @@ The report stores your Liked songs as a regular `scan ytmusic` snapshot, then re
 
 | Action | When | Steps | Quota |
 |---|---|---|---|
-| repoint | B not liked | confirm Liked songs shows A once and A is liked, like B, confirm, unlike A, confirm, full Liked songs check (one A fewer, one B more) | 104 units |
+| repoint | B not liked | confirm Liked songs shows A once and A is liked, like B, confirm, check that Liked songs shows it, unlike A, confirm, full Liked songs check (one A fewer, one B more) | 104 units |
 | merge | B already liked | confirm Liked songs shows A once and B at least once, and A is liked, unlike A, confirm, full Liked songs check (one A fewer) | 53 units |
 
 **Order changes.** Liking B puts it at the top of Liked videos and Liked songs, so a repointed song moves to the top; oldest first keeps the moved songs in their relative order. A merge removes A's entry and leaves B where it is.
 
-**What stops a run.** As in `sync`: a Liked songs check that doesn't match re-likes A. If the re-like works, the finding becomes `skipped`; otherwise A is reported stranded. The run stops either way. A B like that can't be confirmed undone, an unreadable Liked songs list and the daily quota stop it too. The run exits non-zero if any action failed or it stopped early.
+**What stops a run.** As in `sync`: a Liked songs check that doesn't match re-likes A. If the re-like works, the finding becomes `skipped`; otherwise A is reported stranded. The run stops either way. A new B like that YT Music doesn't show (B is undone, A untouched, the finding `skipped`; see [Caveats](https://github.com/zeikar/like-surgeon#caveats)), a B like that can't be confirmed undone, an unreadable Liked songs list and the daily quota stop it too. The run exits non-zero if any action failed or it stopped early.
 
 **Re-scan before the next `sync`.** These are YouTube writes, so `sync` refuses a diagnosis whose older scan predates them: re-scan both sources and re-run `compare-likes` first. `canonicalize --apply` itself doesn't refuse after earlier writes; every action re-reads A, B and Liked songs live before writing.
 
@@ -301,6 +302,7 @@ A delete that can't be confirmed stops the run with nothing undone. The run list
 
 ## Caveats
 
+- **"Show your liked music from YouTube".** With this YT Music setting off (it is on by default), likes made outside YT Music — on YouTube, by an import tool, or by this one — don't appear in Liked songs. `compare-likes` then lists them as `unrendered_music`, and turning the setting on may be all they need. `--relike-unrendered` can't bring them back while it is off, because it re-likes through YouTube. `scan ytmusic`, `sync` (not `--dry-run`) and `canonicalize --apply` warn when it is off. A repoint undoes B's like and stops, leaving A alone, if B doesn't show up; an unlike_shadow or merge that has to be restored re-likes A on YouTube, but the song may stay out of Liked songs until the setting is on.
 - **`ytmusicapi` is community-maintained.** YouTube Music has no official public API — if a scan fails, check the [`ytmusicapi` issue tracker](https://github.com/sigma67/ytmusicapi/issues).
 - **Order alignment has limits.** YT Music exposes no backing id, so pairing relies on order. Gaps where the two counts differ stay report-only, and the YouTube API may stop at 5000 likes (unverified) — if your library is that large, compare the counts in `doctor` with what you see on YouTube.
 - **YouTube's count can be a few higher than a scan's.** An old like can stay in Liked videos (the app and the playlist's `itemCount` count it) while the API reports the video as not liked and leaves it out of `playlistItems`, so scans never see it. It has been seen mostly with videos marked made for kids; they still show in the web list, with no "show unavailable videos" option. Un-liking and re-liking such a video on YouTube fixes it: the API lists it again, and YT Music may pick it up too. `scan youtube-likes` warns with the difference; [how to find them](https://github.com/zeikar/like-surgeon/blob/main/docs/notes/hidden-likes.md).

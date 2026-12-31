@@ -77,6 +77,7 @@ from .sync_preflight import (
 from .youtube_client import playlist_item_video_id
 from .ytmusic_client import (
     SUPPORTED_BROWSERS,
+    YOUTUBE_LIKES_SETTING,
     AuthFileMissingError,
     CookieExtractionError,
     MissingSongsShelfError,
@@ -152,6 +153,39 @@ def _ytmusic_client(cfg: Config) -> YTMusicClient:
             f"[dim]YT Music cookies refreshed from {browser}.[/dim]"
         ),
     )
+
+
+def _warn_if_youtube_likes_hidden(ytm: YTMusicClient, consequence: str) -> None:
+    """Warn when YT Music hides likes made outside it. Only a warning: the
+    settings read is undocumented, so failing it mustn't block a command."""
+    try:
+        shown = ytm.shows_youtube_likes()
+    except (AuthFileMissingError, UnexpectedResponseError) as e:
+        console.print(
+            f"[dim]Couldn't read YT Music's \"{YOUTUBE_LIKES_SETTING}\" setting: "
+            f"{escape(str(e))}[/dim]"
+        )
+        return
+    if not shown:
+        console.print(
+            f'[yellow]⚠ "{YOUTUBE_LIKES_SETTING}" is off in YT Music\'s settings:[/yellow] '
+            f"likes made outside YT Music (YouTube, import tools, this one) aren't shown "
+            f"in Liked songs. {consequence}"
+        )
+
+
+_HIDDEN_LIKES_WRITE_NOTE = (
+    "A like this run adds would stay hidden too: moving a like to another video is undone and "
+    "stops the run, and a like that has to be restored may not show again. Turn the setting on "
+    "first."
+)
+_HIDDEN_LIKES_RELIKE_NOTE = (
+    " Each relike would spend its quota, move the video to the top of Liked videos and end "
+    "'skipped'."
+)
+_RESTORED_MAY_BE_HIDDEN = (
+    f'A restored like doesn\'t show in YT Music while its "{YOUTUBE_LIKES_SETTING}" setting is off.'
+)
 
 
 def _fail(msg: str, code: int = 1) -> NoReturn:
@@ -373,6 +407,11 @@ def scan_ytmusic() -> None:
         console.print(
             f"[green]✓[/green] Snapshot [bold]#{snap.id}[/bold] stored ({len(items)} tracks)."
         )
+    _warn_if_youtube_likes_hidden(
+        client,
+        "[cyan]compare-likes[/cyan] reports the ones that look like music as unrendered_music; "
+        "turning the setting on may be all they need.",
+    )
 
 
 @scan_app.command("youtube-likes")
@@ -1276,9 +1315,6 @@ def _canonicalize_apply(*, limit: int | None, yes: bool, include_flagged: bool) 
             console.print("Nothing to apply.")
             return
 
-        if not yes and not typer.confirm("Proceed?", default=False):
-            raise typer.Abort()
-
         # Function-local so tests can swap the class on the youtube_client module.
         from .youtube_client import YouTubeClient
 
@@ -1302,6 +1338,11 @@ def _canonicalize_apply(*, limit: int | None, yes: bool, include_flagged: bool) 
         except (AuthFileMissingError, UnexpectedResponseError) as e:
             console.print(f"[yellow]YouTube Music auth check failed:[/yellow] {escape(str(e))}")
             raise typer.Exit(1) from e
+        _warn_if_youtube_likes_hidden(ytm, _HIDDEN_LIKES_WRITE_NOTE)
+
+        if not yes and not typer.confirm("Proceed?", default=False):
+            raise typer.Abort()
+
         result = execute(session, actions, [], ytm=ytm, yt=yt)
 
     console.print(
@@ -1316,7 +1357,8 @@ def _canonicalize_apply(*, limit: int | None, yes: bool, include_flagged: bool) 
             f"[yellow]{result.restored} action(s) were undone:[/yellow] the unlike didn't "
             "take or YT Music liked songs didn't change as expected, so the YouTube like was "
             "restored and the finding marked 'skipped'. See "
-            f"[cyan]likesurgeon issues --type {ISSUE_CANONICAL_VERSION}[/cyan]."
+            f"[cyan]likesurgeon issues --type {ISSUE_CANONICAL_VERSION}[/cyan]. "
+            + _RESTORED_MAY_BE_HIDDEN
         )
     if result.quota_exhausted:
         console.print(
@@ -1926,7 +1968,8 @@ def sync(
                 "picks it up (103 units each). Off by default: every re-like moves that video "
                 "to the top of your Liked videos (and of Liked songs, if it then shows). "
                 "Oldest first; a video YT Music still doesn't show afterwards is marked "
-                "skipped (`likesurgeon unskip` to retry)."
+                "skipped (`likesurgeon unskip` to retry). Doesn't help while YT Music's "
+                f'"{YOUTUBE_LIKES_SETTING}" setting is off.'
             ),
         ),
     ] = False,
@@ -1993,9 +2036,6 @@ def sync(
         if dry_run:
             return
 
-        if not yes and not typer.confirm("Proceed?", default=False):
-            raise typer.Abort()
-
         # Function-local so tests can swap the class on the youtube_client module.
         from .youtube_client import YouTubeClient
 
@@ -2020,6 +2060,14 @@ def sync(
             except (AuthFileMissingError, UnexpectedResponseError) as e:
                 console.print(f"[yellow]YouTube Music auth check failed:[/yellow] {escape(str(e))}")
                 raise typer.Exit(1) from e
+            relikes = any(a.kind == "relike" for a in actions)
+            _warn_if_youtube_likes_hidden(
+                ytm, _HIDDEN_LIKES_WRITE_NOTE + (_HIDDEN_LIKES_RELIKE_NOTE if relikes else "")
+            )
+
+        if not yes and not typer.confirm("Proceed?", default=False):
+            raise typer.Abort()
+
         result = execute(session, actions, skips, ytm=ytm, yt=yt)
 
     console.print(
@@ -2040,7 +2088,7 @@ def sync(
             f"take or YT Music liked songs didn't change as expected, so the YouTube like was "
             f"{b_note} and the finding marked "
             "'skipped'. The run stopped there: re-scan both sources and re-run compare-likes "
-            "before syncing again. See [cyan]likesurgeon issues[/cyan]."
+            "before syncing again. See [cyan]likesurgeon issues[/cyan]. " + _RESTORED_MAY_BE_HIDDEN
         )
     if result.quota_exhausted:
         console.print(

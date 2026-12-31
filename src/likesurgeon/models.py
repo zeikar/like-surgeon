@@ -252,7 +252,7 @@ class SyncAttempt(Base):
 
     ``kind`` names the step: ``repoint_precheck_a``,
     ``repoint_precheck_b``, ``repoint_like``, ``repoint_verify``,
-    ``repoint_unlike``, ``repoint_unlike_verify``; ``unlike_shadow_precheck``,
+    ``repoint_b_shown``, ``repoint_unlike``, ``repoint_unlike_verify``; ``unlike_shadow_precheck``,
     ``unlike_shadow_precheck_a``, ``unlike_shadow_unlike``,
     ``unlike_shadow_verify``; ``lm_check``; ``restore_like``,
     ``restore_verify``; ``repoint_rollback``,
@@ -260,7 +260,7 @@ class SyncAttempt(Base):
     ``relike_unlike_verify``, ``relike_like``, ``relike_verify``,
     ``relike_lm_check``; ``canonicalize --apply`` writes ``canonical_precheck_lm``,
     ``canonical_precheck_a``, ``canonical_precheck_b``, ``canonical_like``,
-    ``canonical_verify``, ``canonical_unlike``, ``canonical_unlike_verify``,
+    ``canonical_verify``, ``canonical_b_shown``, ``canonical_unlike``, ``canonical_unlike_verify``,
     ``canonical_rollback``, ``canonical_rollback_verify`` and the shared
     ``lm_check`` / ``restore_*`` rows; or the action kind
     (``repoint`` / ``unlike_shadow`` / ``relike``) for a plan-time skip, and ``interrupted`` when an

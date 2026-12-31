@@ -32,6 +32,9 @@ class FakeAccount:
         self.lm_read_errors: dict[int, BaseException] = {}  # 1-based LM read number -> raised
         self.lm_stale_reads: set[int] = set()  # 1-based LM reads that repeat the previous one
         self.relike_renders: dict[str, str | None] = {}  # renders[v] once a like on unliked v lands
+        # YT Music's "Show your liked music from YouTube", as sync's warning reads
+        # it. Off doesn't hide anything here: use ``renders`` / ``relike_renders``.
+        self.shows_youtube_likes = True
         # Recordings.
         self.rate_calls: list[tuple[str, str]] = []
         self.rating_reads: list[str] = []

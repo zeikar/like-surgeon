@@ -36,7 +36,8 @@ _UNLIKE_KINDS = ("repoint_unlike", "unlike_shadow_unlike", "relike_unlike", "can
 # ``relike_like`` is left out: only its verify proves the like landed, so a kill
 # before that verify keeps ``relike_unlike`` the newest settling row.
 # ``relike_lm_check`` is left out too: A is confirmed liked before it.
-# ``canonical_verify`` and the B-rollback rows are about B; like
+# ``canonical_verify``, the ``*_b_shown`` rows (LM read before A's unlike) and
+# the B-rollback rows are about B; like
 # ``repoint_unlike_verify``, ``canonical_unlike_verify`` is always followed by
 # the LM check or a restore, which settle. Keying on the newest row per video is
 # safe because every action prechecks ``getRating(A) = like`` before it writes a

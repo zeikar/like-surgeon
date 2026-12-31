@@ -18,6 +18,7 @@ from likesurgeon.diagnosis import ISSUE_CANONICAL_VERSION, ISSUE_SHADOW_DUPLICAT
 from likesurgeon.models import Diagnosis, DiagnosisItem, SyncAttempt
 from likesurgeon.sync import PlannedAction, SkipRecord
 from likesurgeon.sync_dispatch import (
+    B_NOT_SHOWN_STOP,
     CANONICALIZE_STOP,
     QUOTA_REJECTED,
     RELIKE_STOP,
@@ -71,6 +72,7 @@ _REPOINT_UNLIKED = [
     *_PRECHECKS,
     ("repoint_like", "applied"),
     ("repoint_verify", "applied"),
+    ("repoint_b_shown", "applied"),
     ("repoint_unlike", "applied"),
     ("repoint_unlike_verify", "applied"),
 ]
@@ -127,6 +129,97 @@ def test_repoint_stops_before_unliking_a_when_bs_like_does_not_land(session: Ses
     ]
 
 
+@pytest.mark.parametrize("kind", ["repoint", "canonical"])
+def test_a_b_that_stays_hidden_never_costs_as_entry(
+    session: Session, sleeps: list[float], kind: str
+) -> None:
+    """YT Music's "Show your liked music from YouTube" is off: a like made
+    through the API isn't shown, neither B's nor a re-like of A. Unliking A
+    would lose its entry for good, so B must show first."""
+    diag = make_diagnosis(session)
+    if kind == "repoint":
+        items = [pair(session, diag, a=f"A{i}", b=f"B{i}") for i in range(2)]
+        renders: dict[str, str | None] = {"A0": "B0", "A1": "B1"}
+        actions = [repoint(it, f"A{i}", f"B{i}") for i, it in enumerate(items)]
+    else:
+        items = [_canonical(session, diag, a=f"A{i}", b=f"B{i}") for i in range(2)]
+        renders = {}
+        actions = [canonical_repoint(it, f"A{i}", f"B{i}") for i, it in enumerate(items)]
+    session.commit()
+    acct = FakeAccount(["x", "A0", "A1"], renders={**renders, "B0": None, "B1": None})
+    acct.relike_renders = {"A0": None, "A1": None}
+    lm_before = acct.lm
+
+    res = execute(session, actions, [], ytm=acct, yt=acct)
+
+    assert acct.lm == lm_before
+    assert acct.rate_calls == [("B0", "like"), ("B0", "none")]  # A0 untouched, B0 undone
+    assert res == ExecResult(
+        applied=0, failed=0, skipped=1, unattempted=1, aborted=B_NOT_SHOWN_STOP
+    )
+    session.refresh(items[0])
+    assert items[0].status == "skipped"
+    head = _REPOINT_UNLIKED[:4] if kind == "repoint" else _CANONICAL_REPOINTED[:4]
+    rows = _attempts(session, items[0].id)
+    assert [(r.kind, r.status) for r in rows] == [
+        *head,
+        (f"{kind}_b_shown", "failed"),
+        *(_ROLLBACK if kind == "repoint" else _CANONICAL_ROLLBACK),
+    ]
+    assert rows[4].reason.startswith("expected +B0, got no change")
+    assert sleeps == [5, 15, 5]
+    assert stranded_unliked_video_ids(session) == frozenset()
+    assert _attempts(session, items[1].id) == []
+
+
+def test_lm_read_failure_before_as_unlike_leaves_a_alone(session: Session) -> None:
+    first, second, actions = _two_repoints(session)
+    acct = FakeAccount(["A1", "A2"], renders={"A1": "B1", "A2": "B2"})
+    acct.lm_read_errors = {2: UnexpectedResponseError("network down")}
+
+    res = execute(session, actions, [], ytm=acct, yt=acct)
+
+    assert (res.applied, res.failed, res.skipped, res.unattempted) == (0, 1, 0, 1)
+    assert res.aborted is not None and "network down" in res.aborted
+    assert acct.rate_calls == [("B1", "like"), ("B1", "none")]
+    session.refresh(first)
+    assert first.status == "open"
+    assert _steps(session, first.id) == [
+        *_REPOINT_UNLIKED[:4],
+        ("repoint_b_shown", "failed"),
+        *_ROLLBACK,
+    ]
+    assert _attempts(session, second.id) == []
+
+
+def test_a_hidden_b_whose_undo_fails_is_reported(session: Session) -> None:
+    item = pair(session, make_diagnosis(session))
+    session.commit()
+    acct = FakeAccount(["A"], renders={"A": "B", "B": None})
+    acct.rate_errors = {("B", "none")}
+
+    res = execute(session, [repoint(item)], [], ytm=acct, yt=acct)
+
+    assert res == ExecResult(
+        applied=0, failed=0, skipped=1, left_liked=("B",), aborted=B_NOT_SHOWN_STOP
+    )
+    assert "A" in acct.liked
+
+
+def test_a_b_that_shows_only_on_the_re_read_is_repointed(
+    session: Session, sleeps: list[float]
+) -> None:
+    item = pair(session, make_diagnosis(session))
+    session.commit()
+    acct = FakeAccount(["x", "A"], renders={"A": "B"})
+    acct.lm_stale_reads = {2}
+
+    res = execute(session, [repoint(item)], [], ytm=acct, yt=acct)
+
+    assert res == ExecResult(applied=1, failed=0, skipped=0)
+    assert sleeps == [5, 15, 5]
+
+
 def test_repoint_restores_a_when_its_unlike_drops_another_song(
     session: Session, sleeps: list[float]
 ) -> None:
@@ -147,9 +240,9 @@ def test_repoint_restores_a_when_its_unlike_drops_another_song(
     assert item.status == "skipped"
     rows = _attempts(session, item.id)
     assert [(r.kind, r.status) for r in rows] == [*_REPOINT_UNLIKED, *_RESTORED, *_ROLLBACK]
-    assert rows[6].reason.startswith("expected no change, got -C +B")
+    assert rows[7].reason.startswith("expected no change, got -C +B")
     assert sleeps == [5, 5, 15, 5, 5]
-    assert acct.lm_reads == 3  # baseline, check, re-read
+    assert acct.lm_reads == 4  # baseline, B shown, check, re-read
 
 
 @pytest.mark.parametrize("restore_breaks", ["rate_error", "like_does_not_land"])
@@ -330,6 +423,7 @@ def test_repoint_unlike_that_does_not_take_relikes_a_and_checks_lm(session: Sess
         *_PRECHECKS,
         ("repoint_like", "applied"),
         ("repoint_verify", "applied"),
+        ("repoint_b_shown", "applied"),
         ("repoint_unlike", "failed"),
         ("repoint_unlike_verify", "failed"),
         *_STILL_LIKED,
@@ -340,7 +434,7 @@ def test_repoint_unlike_that_does_not_take_relikes_a_and_checks_lm(session: Sess
         session.refresh(it)
     assert [it.status for it in items] == ["applied", "skipped", "open"]
     assert _attempts(session, items[2].id) == []
-    assert acct.lm_reads == 3  # baseline + one check per attempted action
+    assert acct.lm_reads == 5  # baseline + B shown and a check per attempted action
 
 
 @pytest.mark.parametrize("kind", ["repoint", "unlike_shadow"])
@@ -350,7 +444,7 @@ def test_an_unlike_landing_after_its_verify_read_cannot_win(session: Session, ki
     if kind == "repoint":
         item = pair(session, make_diagnosis(session))
         acct = FakeAccount(["x", "A", "y"], renders={"A": "B"})
-        action, head = repoint(item), [*_REPOINT_UNLIKED[:5]]
+        action, head = repoint(item), [*_REPOINT_UNLIKED[:6]]
         rate_calls = [("B", "like"), ("A", "none"), ("A", "like"), ("B", "none")]
         tail = _ROLLBACK
     else:
@@ -391,7 +485,7 @@ def test_an_unlike_landing_after_the_first_relike_is_relike_again(session: Sessi
     assert res == ExecResult(applied=0, failed=0, skipped=1, restored=1, aborted=RESTORED_STOP)
     assert "A" in acct.liked
     assert _steps(session, item.id) == [
-        *_REPOINT_UNLIKED[:5],
+        *_REPOINT_UNLIKED[:6],
         ("repoint_unlike_verify", "failed"),
         *_STILL_LIKED[:2],
         ("lm_check", "failed"),
@@ -415,7 +509,7 @@ def test_a_late_unlike_whose_relike_fails_still_gets_the_lm_check(session: Sessi
     )
     assert "A" not in acct.liked
     assert _steps(session, item.id) == [
-        *_REPOINT_UNLIKED[:5],
+        *_REPOINT_UNLIKED[:6],
         ("repoint_unlike_verify", "failed"),
         ("restore_like", "failed"),
         ("lm_check", "failed"),  # A's late unlike took its entry
@@ -459,7 +553,7 @@ def test_a_matching_check_is_the_next_actions_baseline(session: Session) -> None
     )
 
     assert res == ExecResult(applied=2, failed=0, skipped=0)
-    assert acct.lm_reads == 3  # baseline + one check per action
+    assert acct.lm_reads == 5  # baseline + B shown and a check per action
 
 
 # ---------------------------------------------------------------------------
@@ -592,7 +686,7 @@ def test_lm_read_failure_after_an_unlike_restores_a_and_stops(session: Session) 
     second = pair(session, diag, a="A2", b="B2")
     session.commit()
     acct = FakeAccount(["A1", "A2"], renders={"A1": "B1", "A2": "B2"})
-    acct.lm_read_errors = {2: UnexpectedResponseError("network down")}
+    acct.lm_read_errors = {3: UnexpectedResponseError("network down")}
 
     res = execute(
         session, [repoint(first, "A1", "B1"), repoint(second, "A2", "B2")], [], ytm=acct, yt=acct
@@ -659,12 +753,12 @@ def test_quota_on_the_unlike_leaves_a_liked(session: Session) -> None:
     assert "A1" in acct.liked
     rows = _attempts(session, first.id)
     assert [(r.kind, r.status) for r in rows] == [
-        *_REPOINT_UNLIKED[:4],
+        *_REPOINT_UNLIKED[:5],
         ("repoint_unlike", "failed"),
         ("repoint_rollback", "failed"),
     ]
     # Nothing was sent, so an unlike with nothing after it doesn't strand A here.
-    assert rows[4].reason.startswith(QUOTA_REJECTED)
+    assert rows[5].reason.startswith(QUOTA_REJECTED)
     assert stranded_unliked_video_ids(session) == frozenset()
 
 
@@ -679,7 +773,7 @@ def test_quota_after_the_unlike_still_runs_the_lm_check(session: Session) -> Non
 
     assert res == ExecResult(applied=0, failed=1, skipped=0, quota_exhausted=True, unattempted=1)
     assert _steps(session, first.id) == [
-        *_REPOINT_UNLIKED[:5],
+        *_REPOINT_UNLIKED[:6],
         ("repoint_unlike_verify", "failed"),
         ("lm_check", "applied"),
     ]
@@ -736,7 +830,7 @@ def test_quota_mid_action_never_leaves_a_unliked_unreported(
         left_unliked=("A1",),
         aborted=RESTORED_STOP,
     )
-    assert _steps(session, first.id) == [*_REPOINT_UNLIKED[:5], *tail]
+    assert _steps(session, first.id) == [*_REPOINT_UNLIKED[:6], *tail]
     assert _attempts(session, second.id) == []
     assert stranded_unliked_video_ids(session) == {"A1"}  # and on later runs too
 
@@ -801,7 +895,7 @@ def test_an_interrupt_after_the_unlike_is_recorded_and_strands_a(session: Sessio
     item = pair(session, make_diagnosis(session))
     session.commit()
     acct = FakeAccount(["x", "A", "y"], renders={"A": "B"})
-    acct.lm_read_errors = {2: KeyboardInterrupt()}  # read 1 is the baseline
+    acct.lm_read_errors = {3: KeyboardInterrupt()}  # after the baseline and B shown
 
     with pytest.raises(KeyboardInterrupt):
         execute(session, [repoint(item)], [], ytm=acct, yt=acct)
@@ -821,7 +915,7 @@ def test_an_interrupt_whose_row_cant_be_saved_still_names_a(
     item = pair(session, make_diagnosis(session))
     session.commit()
     acct = FakeAccount(["x", "A", "y"], renders={"A": "B"})
-    acct.lm_read_errors = {2: KeyboardInterrupt()}
+    acct.lm_read_errors = {3: KeyboardInterrupt()}
     real_commit, commits = session.commit, []
 
     def commit() -> None:
@@ -864,7 +958,7 @@ def test_each_write_row_is_on_disk_before_the_next_wait(
 
     # Wait 1 confirms B's like; wait 2 confirms A's unlike.
     assert committed_at_waits[0] == [*_PRECHECKS, ("repoint_like", "applied")]
-    assert committed_at_waits[1] == _REPOINT_UNLIKED[:5]
+    assert committed_at_waits[1] == _REPOINT_UNLIKED[:6]
 
 
 def test_an_unlike_that_errors_but_lands_is_still_checked(session: Session) -> None:
@@ -879,7 +973,7 @@ def test_an_unlike_that_errors_but_lands_is_still_checked(session: Session) -> N
     assert res == ExecResult(applied=0, failed=1, skipped=0)
     assert "A" not in acct.liked
     assert _steps(session, item.id) == [
-        *_REPOINT_UNLIKED[:4],
+        *_REPOINT_UNLIKED[:5],
         ("repoint_unlike", "failed"),
         ("repoint_unlike_verify", "applied"),
         ("lm_check", "applied"),
@@ -905,7 +999,7 @@ def test_a_like_that_errors_but_lands_makes_the_next_action_reread_lm(session: S
     assert "A1" in acct.liked and "B1" not in acct.liked
     session.refresh(second)
     assert second.status == "applied"
-    assert acct.lm_reads == 3  # baseline, fresh baseline after B1's stray like, check
+    assert acct.lm_reads == 4  # baseline, fresh baseline after B1's stray like, B2 shown, check
 
 
 def test_a_stale_lm_read_is_settled_by_the_re_read(session: Session, sleeps: list[float]) -> None:
@@ -1217,6 +1311,7 @@ _CANONICAL_REPOINTED = [
     *_CANONICAL_PRECHECKS,
     ("canonical_like", "applied"),
     ("canonical_verify", "applied"),
+    ("canonical_b_shown", "applied"),
     ("canonical_unlike", "applied"),
     ("canonical_unlike_verify", "applied"),
 ]
@@ -1345,7 +1440,7 @@ def test_two_as_sharing_one_b_repoint_then_merge(session: Session) -> None:
     assert acct.lm == ["B", "x"]
     assert _steps(session, older.id) == [*_CANONICAL_REPOINTED, ("lm_check", "applied")]
     assert _steps(session, newer.id) == [*_CANONICAL_MERGED, ("lm_check", "applied")]
-    assert acct.lm_reads == 3  # baseline + one check per action
+    assert acct.lm_reads == 4  # baseline, B shown, one check per action
 
 
 @pytest.mark.parametrize(
@@ -1427,11 +1522,13 @@ def test_canonical_merge_skips_when_b_is_liked_but_not_shown(session: Session) -
     assert "doesn't show B" in rows[-1].reason
 
 
-def test_canonical_repoint_restores_a_and_undoes_b_when_b_is_not_shown(session: Session) -> None:
-    """B's like doesn't render as B, so LM lost A without gaining B: A is
-    re-liked, B's like undone, and the run stops."""
+def test_canonical_repoint_restores_a_and_undoes_b_when_another_song_drops(
+    session: Session,
+) -> None:
+    """A1's like shows as C (the A1 entry is D's), so unliking it drops C: A1
+    is re-liked, B's like undone, and the run stops."""
     first, second = _two_canonical(session)
-    acct = FakeAccount(["x", "A1", "A2"], renders={"B1": None})
+    acct = FakeAccount(["x", "D", "A1", "A2"], renders={"D": "A1", "A1": "C"})
     actions = [canonical_repoint(first, "A1", "B1"), canonical_repoint(second, "A2", "B2")]
 
     res = execute(session, actions, [], ytm=acct, yt=acct)
@@ -1489,11 +1586,11 @@ def test_quota_on_the_canonical_unlike_leaves_a_liked(session: Session) -> None:
     assert "A1" in acct.liked
     rows = _attempts(session, first.id)
     assert [(r.kind, r.status) for r in rows] == [
-        *_CANONICAL_REPOINTED[:4],
+        *_CANONICAL_REPOINTED[:5],
         ("canonical_unlike", "failed"),
         ("canonical_rollback", "failed"),
     ]
-    assert rows[4].reason.startswith(QUOTA_REJECTED)
+    assert rows[5].reason.startswith(QUOTA_REJECTED)
     assert stranded_unliked_video_ids(session) == frozenset()
 
 
@@ -1502,7 +1599,7 @@ def test_an_interrupt_after_the_canonical_unlike_strands_a(session: Session) -> 
     item = _canonical(session)
     session.commit()
     acct = FakeAccount(["x", "A", "y"])
-    acct.lm_read_errors = {2: KeyboardInterrupt()}  # read 1 is the baseline
+    acct.lm_read_errors = {3: KeyboardInterrupt()}  # after the baseline and B shown
 
     with pytest.raises(KeyboardInterrupt):
         execute(session, [canonical_repoint(item)], [], ytm=acct, yt=acct)
@@ -1518,11 +1615,11 @@ def test_an_interrupt_after_the_canonical_unlike_strands_a(session: Session) -> 
 
 
 def test_a_failed_canonical_restore_leaves_a_unliked_and_stops(session: Session) -> None:
-    """B's like isn't shown and A's re-like fails: A is reported, B's like
+    """Unliking A drops another song and A's re-like fails: A is reported, B's like
     stays (it is the song's only like now), and the run stops."""
     item = _canonical(session)
     session.commit()
-    acct = FakeAccount(["x", "A", "y"], renders={"B": None})
+    acct = FakeAccount(["x", "D", "A"], renders={"D": "A", "A": "C"})
     acct.rate_errors = {("A", "like")}
 
     res = execute(session, [canonical_repoint(item)], [], ytm=acct, yt=acct)
@@ -1546,7 +1643,7 @@ def test_lm_read_failure_after_the_canonical_unlike_keeps_its_own_stop(session: 
     item = _canonical(session)
     session.commit()
     acct = FakeAccount(["x", "A", "y"])
-    acct.lm_read_errors = {2: UnexpectedResponseError("network down")}
+    acct.lm_read_errors = {3: UnexpectedResponseError("network down")}
 
     res = execute(session, [canonical_repoint(item)], [], ytm=acct, yt=acct)
 
@@ -1567,7 +1664,7 @@ def test_lm_read_failure_after_the_canonical_unlike_keeps_its_own_stop(session: 
 def test_a_failed_b_rollback_after_a_canonical_restore_reports_b(session: Session) -> None:
     item = _canonical(session)
     session.commit()
-    acct = FakeAccount(["x", "A", "y"], renders={"B": None})
+    acct = FakeAccount(["x", "D", "A"], renders={"D": "A", "A": "C"})
     acct.rate_errors = {("B", "none")}
 
     res = execute(session, [canonical_repoint(item)], [], ytm=acct, yt=acct)

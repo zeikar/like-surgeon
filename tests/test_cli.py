@@ -278,6 +278,9 @@ def test_scan_ytmusic_fetches_every_liked_song(
             limits.append(limit)
             return [{"videoId": "v1", "title": "Song", "artists": [{"name": "X"}]}]
 
+        def shows_youtube_likes(self) -> bool:
+            return True
+
     monkeypatch.setattr(_cli_mod, "YTMusicClient", _FakeYTMusic)
 
     result = CliRunner().invoke(_cli_mod.app, ["scan", "ytmusic"])
@@ -971,6 +974,9 @@ def test_snapshots_lists_likes_only_and_counts_playlist_snapshots(
         lambda self, limit=None: [{"videoId": "v1", "title": "Song", "artists": [{"name": "X"}]}],
         raising=False,
     )
+    monkeypatch.setattr(
+        _FakeYTMusicPlaylists, "shows_youtube_likes", lambda self: True, raising=False
+    )
     assert CliRunner().invoke(app, ["scan", "ytmusic"]).exit_code == 0
 
     result = CliRunner().invoke(app, ["snapshots"], env={"COLUMNS": "200"})
@@ -1337,6 +1343,9 @@ class _FakeYTMusicWrite:
     def fetch_liked_songs(self, limit: int | None = None) -> list[dict[str, Any]]:
         return type(self).account.fetch_liked_songs(limit)
 
+    def shows_youtube_likes(self) -> bool:
+        return type(self).account.shows_youtube_likes
+
 
 @pytest.fixture(autouse=True)
 def _reset_sync_fakes(monkeypatch: pytest.MonkeyPatch) -> Iterable[None]:
@@ -1493,6 +1502,7 @@ _REPOINT_ROWS = [
     "repoint_precheck_b",
     "repoint_like",
     "repoint_verify",
+    "repoint_b_shown",
     "repoint_unlike",
     "repoint_unlike_verify",
     "lm_check",
@@ -1563,8 +1573,70 @@ def test_sync_confirmation_no_aborts(
 
     assert result.exit_code != 0
     assert _sync_rows(fake_home)[1] == []
-    assert _FakeYouTubeWrite.instances == []
-    assert _FakeYTMusicWrite.instances == []
+    assert patch_sync_clients.rate_calls == []
+
+
+_HIDDEN_LIKES_WARNING = '"Show your liked music from YouTube" is off'
+
+
+@pytest.mark.parametrize("command", ["sync", "canonicalize"])
+def test_hidden_youtube_likes_are_warned_about_before_the_prompt(
+    fake_home: Path, patch_sync_clients: FakeAccount, command: str
+) -> None:
+    from likesurgeon.cli import app
+    from likesurgeon.diagnosis import ISSUE_RELINKED
+
+    if command == "sync":
+        _seed_pairs(fake_home, [(ISSUE_RELINKED, "A", "B", False)])
+        args = ["sync"]
+    else:
+        _seed_canonical(fake_home, [("A", "B", False)])
+        args = ["canonicalize", "--apply"]
+    patch_sync_clients.shows_youtube_likes = False
+
+    out = _out(CliRunner().invoke(app, args, input="n\n"))
+
+    assert out.index(_HIDDEN_LIKES_WARNING) < out.index("Proceed?")
+    assert patch_sync_clients.rate_calls == []
+
+    patch_sync_clients.shows_youtube_likes = True
+    assert _HIDDEN_LIKES_WARNING not in _out(CliRunner().invoke(app, args, input="n\n"))
+
+
+def test_an_unreadable_youtube_likes_setting_does_not_block_sync(
+    fake_home: Path, patch_sync_clients: FakeAccount, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from likesurgeon.cli import app
+    from likesurgeon.diagnosis import ISSUE_RELINKED
+    from likesurgeon.ytmusic_client import UnexpectedResponseError
+
+    def unreadable(self: Any) -> bool:
+        raise UnexpectedResponseError("settings page changed")
+
+    _seed_pairs(fake_home, [(ISSUE_RELINKED, "A", "B", False)])
+    acct = patch_sync_clients
+    acct.liked, acct.renders = ["A"], {"A": "B"}
+    monkeypatch.setattr(_FakeYTMusicWrite, "shows_youtube_likes", unreadable)
+
+    result = CliRunner().invoke(app, ["sync", "--yes"])
+
+    assert result.exit_code == 0, result.output
+    assert "settings page changed" in _out(result)
+    assert "applied=1" in _out(result)
+
+
+def test_scan_ytmusic_warns_when_youtube_likes_are_hidden(
+    fake_home: Path, patch_sync_clients: FakeAccount
+) -> None:
+    from likesurgeon.cli import app
+
+    patch_sync_clients.shows_youtube_likes = False
+
+    result = CliRunner().invoke(app, ["scan", "ytmusic"])
+
+    assert result.exit_code == 0, result.output
+    assert _HIDDEN_LIKES_WARNING in _out(result)
+    assert "unrendered_music" in _out(result)
 
 
 def test_sync_rejects_removed_flags(fake_home: Path) -> None:
@@ -2089,9 +2161,9 @@ def test_sync_recovers_stale_liked_songs_read_by_refreshing_cookies(
     ids = _seed_pairs(fake_home, [(ISSUE_RELINKED, "A", "B", False)])
     acct = patch_sync_clients
     acct.liked, acct.renders = ["A"], {"A": "B"}
-    # Read 1 is the auth probe, read 2 the baseline, read 3 the check after the
-    # action: a logged-out page, which ytmusicapi's parser reports as KeyError.
-    acct.lm_read_errors = {3: KeyError("twoColumnBrowseResultsRenderer")}
+    # Read 1 is the auth probe, read 2 the baseline, read 3 shows B, read 4 the
+    # check after the action: a logged-out page, which ytmusicapi's parser reports as KeyError.
+    acct.lm_read_errors = {4: KeyError("twoColumnBrowseResultsRenderer")}
 
     result = CliRunner().invoke(app, ["sync", "--yes"])
 
@@ -2115,7 +2187,7 @@ def test_sync_restores_when_refreshed_liked_songs_read_fails_too(
     acct = patch_sync_clients
     acct.liked, acct.renders = ["A"], {"A": "B"}
     stale = KeyError("twoColumnBrowseResultsRenderer")
-    acct.lm_read_errors = {3: stale, 4: stale}
+    acct.lm_read_errors = {4: stale, 5: stale}
 
     result = CliRunner().invoke(app, ["sync", "--yes"])
 
@@ -3103,6 +3175,7 @@ _CANONICAL_REPOINT_ROWS = [
     "canonical_precheck_b",
     "canonical_like",
     "canonical_verify",
+    "canonical_b_shown",
     "canonical_unlike",
     "canonical_unlike_verify",
     "lm_check",
@@ -3213,8 +3286,6 @@ def test_canonicalize_apply_declined_prompt_writes_nothing(
     assert result.exit_code == 1, result.output
     assert patch_sync_clients.rate_calls == []
     assert _sync_rows(fake_home) == ({item_id: "open"}, [])
-    assert _FakeYouTubeWrite.instances == []
-    assert _FakeYTMusicWrite.instances == []
 
 
 def test_canonicalize_apply_leaves_skipped_and_report_only_findings_alone(

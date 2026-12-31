@@ -21,6 +21,7 @@ from likesurgeon.ytmusic_client import (
     YTMusicClient,
     parse_account_menu,
     parse_artist_page,
+    parse_shows_youtube_likes,
 )
 
 
@@ -1279,3 +1280,45 @@ def test_fetch_playlists_missing_auth_raises() -> None:
     client = YTMusicClient(browser_path=Path("/nope/browser.json"))
     with pytest.raises(AuthFileMissingError):
         client.fetch_playlists(["PL1"])
+
+
+# ---------------------------------------------------------------------------
+# parse_shows_youtube_likes
+# ---------------------------------------------------------------------------
+
+
+def _settings(*toggles: dict[str, Any]) -> dict[str, Any]:
+    """An ``account/get_setting`` response, cut down to what is read."""
+    items: list[dict[str, Any]] = [{"settingReadOnlyItemRenderer": {}}]
+    items += [{"settingBooleanRenderer": t} for t in toggles]
+    return {
+        "items": [
+            {"settingCategoryCollectionRenderer": {"items": [{"settingActionRenderer": {}}]}},
+            {"settingCategoryCollectionRenderer": {"items": items}},
+        ]
+    }
+
+
+@pytest.mark.parametrize("enabled", [True, False])
+def test_shows_youtube_likes_reads_the_toggle(enabled: bool) -> None:
+    response = _settings(
+        {"itemId": "SAFETY_MODE"},  # seen live without ``enabled``
+        {"itemId": "MUSIC_DYNAMIC_QUEUE", "enabled": not enabled},
+        {"itemId": "MUSIC_SHOW_YT_LIKES", "enabled": enabled},
+    )
+    assert parse_shows_youtube_likes(response) is enabled
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _settings({"itemId": "SAFETY_MODE"}),  # signed out: the toggle isn't listed
+        _settings({"itemId": "MUSIC_SHOW_YT_LIKES"}),
+        {"items": [{"somethingElse": {}}]},
+        {},
+        None,
+    ],
+)
+def test_shows_youtube_likes_never_guesses(response: Any) -> None:
+    with pytest.raises(UnexpectedResponseError):
+        parse_shows_youtube_likes(response)
