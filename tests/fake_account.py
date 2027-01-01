@@ -14,6 +14,7 @@ from __future__ import annotations
 from typing import Any
 
 from likesurgeon.youtube_client import YouTubeQuotaExceededError, YouTubeWriteError
+from likesurgeon.ytmusic_client import UnexpectedResponseError
 
 
 class FakeAccount:
@@ -32,11 +33,13 @@ class FakeAccount:
         self.lm_read_errors: dict[int, BaseException] = {}  # 1-based LM read number -> raised
         self.lm_stale_reads: set[int] = set()  # 1-based LM reads that repeat the previous one
         self.relike_renders: dict[str, str | None] = {}  # renders[v] once a like on unliked v lands
+        self.rate_song_errors: set[tuple[str, str]] = set()  # YT Music's rating call raises
         # YT Music's "Show your liked music from YouTube", as sync's warning reads
         # it. Off doesn't hide anything here: use ``renders`` / ``relike_renders``.
         self.shows_youtube_likes = True
         # Recordings.
         self.rate_calls: list[tuple[str, str]] = []
+        self.rate_song_calls: list[tuple[str, str]] = []
         self.rating_reads: list[str] = []
         self.lm_reads = 0
         self._youtube_calls = 0
@@ -59,6 +62,12 @@ class FakeAccount:
         self._youtube_call(video_id, rating)
         if (video_id, rating) in self.rate_errors:
             raise YouTubeWriteError(video_id, rating, "boom")
+        self._set_rating(video_id, rating, self.relike_renders)
+        if (video_id, rating) in self.rate_errors_after_landing:
+            raise YouTubeWriteError(video_id, rating, "timed out")
+
+    def _set_rating(self, video_id: str, rating: str, renders: dict[str, str | None]) -> None:
+        """``renders``: what LM shows once this call's like on an unliked video lands."""
         if rating == "none":
             if video_id in self.unlike_lands_late:
                 self._pending_unlikes[video_id] = self.unlike_lands_late[video_id]
@@ -66,10 +75,8 @@ class FakeAccount:
                 self.liked.remove(video_id)
         elif video_id not in self.liked and video_id not in self.like_does_not_land:
             self.liked.insert(0, video_id)
-            if video_id in self.relike_renders:
-                self.renders[video_id] = self.relike_renders[video_id]
-        if (video_id, rating) in self.rate_errors_after_landing:
-            raise YouTubeWriteError(video_id, rating, "timed out")
+            if video_id in renders:
+                self.renders[video_id] = renders[video_id]
 
     def is_in_liked_videos(self, video_id: str) -> bool:
         self.rating_reads.append(video_id)
@@ -86,6 +93,13 @@ class FakeAccount:
         return liked
 
     # --- YTMusicClient surface -------------------------------------------
+
+    def rate_song(self, video_id: str, rating: str) -> None:
+        """A like made here shows as the video itself, whatever ``relike_renders`` says."""
+        self.rate_song_calls.append((video_id, rating))
+        if (video_id, rating) in self.rate_song_errors:
+            raise UnexpectedResponseError("rate_song boom")
+        self._set_rating(video_id, rating, {video_id: video_id})
 
     def fetch_liked_songs(self, limit: int | None = None) -> list[dict[str, Any]]:
         self.lm_reads += 1

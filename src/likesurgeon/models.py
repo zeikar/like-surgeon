@@ -193,7 +193,7 @@ class DiagnosisItem(Base):
         be write-eligible (``confidence == 1.0``).
       - ``dead_unrendered`` — a dead YouTube like with no YT Music entry.
       - ``unrendered_music`` — a playable music like with no YT Music entry;
-        ``sync --relike-unrendered`` acts on it.
+        ``sync --relike-unrendered`` / ``--relike-via-ytmusic`` act on it.
       - ``unbacked_lm_entry`` — a YT Music entry with no YouTube like behind it.
       - ``metadata_drift`` — the same ``video_id`` appears in two snapshots
         of one source with meaningfully different title or artists.
@@ -263,9 +263,11 @@ class SyncAttempt(Base):
     ``canonical_verify``, ``canonical_b_shown``, ``canonical_unlike``, ``canonical_unlike_verify``,
     ``canonical_rollback``, ``canonical_rollback_verify`` and the shared
     ``lm_check`` / ``restore_*`` rows; or the action kind
-    (``repoint`` / ``unlike_shadow`` / ``relike``) for a plan-time skip, and ``interrupted`` when an
-    action stopped after A's unlike call started. See ``sync_dispatch.py`` for the
-    authoritative list. Playlist actions (``playlist_dispatch.py``: repoints and,
+    (``repoint`` / ``unlike_shadow`` / ``relike`` / ``relike_ytmusic``) for a
+    plan-time skip, and ``interrupted`` when an action stopped after A's unlike
+    call started. A ``relike_ytmusic`` action writes the ``relike_*`` rows. See
+    ``sync_dispatch.py`` for the authoritative list.
+    Playlist actions (``playlist_dispatch.py``: repoints and,
     for ``canonicalize-playlists``, merges) write
     ``playlist_precheck``, ``playlist_insert``, ``playlist_insert_verify``,
     ``playlist_ytm_verify``, ``playlist_delete``, ``playlist_delete_verify``,

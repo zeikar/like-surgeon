@@ -1343,6 +1343,9 @@ class _FakeYTMusicWrite:
     def fetch_liked_songs(self, limit: int | None = None) -> list[dict[str, Any]]:
         return type(self).account.fetch_liked_songs(limit)
 
+    def rate_song(self, video_id: str, rating: str) -> None:
+        type(self).account.rate_song(video_id, rating)
+
     def shows_youtube_likes(self) -> bool:
         return type(self).account.shows_youtube_likes
 
@@ -1853,6 +1856,79 @@ def test_sync_relike_limit_takes_the_oldest(
     assert acct.rate_calls == [("A1", "none"), ("A1", "like")]
 
 
+def test_sync_relike_via_ytmusic_touches_only_unrendered_music(
+    fake_home: Path,
+    patch_sync_clients: FakeAccount,
+) -> None:
+    """With YT Music hiding YouTube likes, a repoint would stop the run first;
+    this mode leaves it out, and the setting's warning with it."""
+    from likesurgeon.cli import app
+    from likesurgeon.diagnosis import ISSUE_RELINKED, ISSUE_UNRENDERED_MUSIC
+
+    ids = _seed_pairs(
+        fake_home,
+        [(ISSUE_RELINKED, "A", "B", False), (ISSUE_UNRENDERED_MUSIC, "U", None, None)],
+    )
+    acct = patch_sync_clients
+    acct.shows_youtube_likes = False
+    acct.liked, acct.renders = ["A", "U"], {"A": "B", "U": None}
+    acct.relike_renders = {"B": None, "U": None}
+
+    result = CliRunner().invoke(app, ["sync", "--yes", "--relike-via-ytmusic"])
+
+    assert result.exit_code == 0, result.output
+    assert "applied=1 failed=0 skipped=0" in _out(result)
+    assert _HIDDEN_LIKES_WARNING not in _out(result)
+    assert acct.rate_calls == []
+    assert acct.rate_song_calls == [("U", "none"), ("U", "like")]
+    assert acct.lm == ["U", "B"]
+    statuses, attempts = _sync_rows(fake_home)
+    assert statuses == {ids[0]: "open", ids[1]: "applied"}
+    assert {item_id for item_id, _, _ in attempts} == {ids[1]}
+
+
+def test_sync_relike_via_ytmusic_says_what_an_earlier_relike_skipped(
+    fake_home: Path, patch_sync_clients: FakeAccount
+) -> None:
+    """With the setting off --relike-unrendered skips every video it tries, so a
+    plan without them must say why."""
+    from likesurgeon.cli import app
+    from likesurgeon.models import DiagnosisItem
+
+    ids = _seed_unrendered(fake_home, 3)
+    s = _open_db(fake_home)
+    try:
+        for item_id in ids[:2]:
+            s.get(DiagnosisItem, item_id).status = "skipped"
+        s.commit()
+    finally:
+        s.close()
+    runner = CliRunner()
+
+    result = runner.invoke(app, ["sync", "--dry-run", "--relike-via-ytmusic"])
+
+    assert result.exit_code == 0, result.output
+    assert "relike_ytmusic: 1" in _out(result)
+    assert "2 unrendered_music finding(s) marked 'skipped' are left out" in _out(result)
+    assert "likesurgeon unskip <id>" in _out(result)
+    assert "left out" not in _out(runner.invoke(app, ["sync", "--dry-run"]))
+
+
+@pytest.mark.parametrize("other", ["--relike-unrendered", "--include-playable"])
+def test_sync_relike_via_ytmusic_refuses_the_other_opt_ins(
+    fake_home: Path, patch_sync_clients: FakeAccount, other: str
+) -> None:
+    from likesurgeon.cli import app
+
+    _seed_unrendered(fake_home)
+
+    result = CliRunner().invoke(app, ["sync", "--yes", "--relike-via-ytmusic", other])
+
+    assert result.exit_code == 1, result.output
+    assert patch_sync_clients.rate_song_calls == []
+    assert _FakeYTMusicWrite.instances == []
+
+
 def test_sync_without_the_flag_leaves_unrendered_untouched(
     fake_home: Path,
     patch_sync_clients: FakeAccount,
@@ -1996,7 +2072,10 @@ def test_sync_lists_videos_stranded_by_an_earlier_run(
     assert result.exit_code == 0, result.output
     out = _out(result)
     assert "without confirming the result: src_0. For each, check whether the song" in out
-    assert "if it isn't, re-like that original YouTube video by hand." in out
+    assert (
+        'if it isn\'t, re-like that original YouTube video by hand (in YT Music if its "Show your liked music from YouTube" setting is off).'
+        in out
+    )
 
 
 def test_sync_quota_exhaustion_stops_and_says_to_rescan(
@@ -2083,7 +2162,10 @@ def test_sync_names_videos_left_unliked(
 
     assert result.exit_code == 1, result.output
     out = _out(result)
-    assert "they may be liked nowhere right now: A Re-like them on YouTube by hand." in out
+    assert (
+        'they may be liked nowhere right now: A Re-like them on YouTube by hand (in YT Music if its "Show your liked music from YouTube" setting is off).'
+        in out
+    )
 
 
 def test_sync_stops_when_liked_songs_cannot_be_read(

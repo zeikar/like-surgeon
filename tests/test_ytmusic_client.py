@@ -226,8 +226,8 @@ def account_menu(account: dict[str, Any]) -> dict[str, Any]:
 
 
 class _SequenceYTMusic:
-    """Fake YTMusic whose successive reads (``get_liked_songs``,
-    ``get_library_playlists``, ``get_playlist``; shared across rebuilds) raise
+    """Fake YTMusic whose successive calls (``get_liked_songs``,
+    ``get_library_playlists``, ``get_playlist``, ``rate_song``; shared across rebuilds) raise
     or return the next item of ``outcomes``; ``account`` is what the account
     menu reports (an exception is raised; a list gives successive reports)."""
 
@@ -236,6 +236,7 @@ class _SequenceYTMusic:
         self.calls = 0
         self.account = {"accountName": "Me", "channelHandle": "@me"} if account is None else account
         self.account_reads = 0
+        self.ratings: list[tuple[str, str]] = []
 
     def _next(self) -> Any:
         outcome = self.outcomes[self.calls]
@@ -251,6 +252,10 @@ class _SequenceYTMusic:
         return self._next()
 
     def get_playlist(self, playlist_id: str, limit: int | None = None) -> Any:
+        return self._next()
+
+    def rate_song(self, video_id: str, rating: str) -> Any:
+        self.ratings.append((video_id, rating))
         return self._next()
 
     def _send_request(self, endpoint: str, body: dict[str, Any]) -> Any:
@@ -336,6 +341,27 @@ def test_fetch_liked_songs_refreshes_cookies_and_retries_once(
     if sys.platform != "win32":
         assert auth_file.stat().st_mode & 0o777 == 0o600
     assert _only_auth_file_left(auth_file)
+
+
+@pytest.mark.parametrize(("rating", "sent"), [("like", "LIKE"), ("none", "INDIFFERENT")])
+def test_rate_song_refreshes_cookies_and_sends_the_rating_again(
+    extractions: list[tuple[str, Path]], auth_file: Path, rating: Any, sent: str
+) -> None:
+    stale = YTMusicServerError("Server returned HTTP 401: Unauthorized.")
+    fake = _SequenceYTMusic([stale, {}])
+
+    _refresh_client(fake, auth_file).rate_song("v1", rating)
+
+    assert fake.ratings == [("v1", sent)] * 2
+    assert len(extractions) == 1
+
+
+def test_rate_song_wraps_failures_as_unexpected_response(auth_file: Path) -> None:
+    fake = _SequenceYTMusic([ConnectionError("network down")])
+
+    with pytest.raises(UnexpectedResponseError, match="network down"):
+        _refresh_client(fake, auth_file).rate_song("v1", "like")
+    assert len(fake.ratings) == 1  # new cookies wouldn't help
 
 
 _EMAIL_HASH = hashlib.sha256(b"me@example.com").hexdigest()
