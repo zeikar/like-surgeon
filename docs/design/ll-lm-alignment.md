@@ -58,7 +58,7 @@ For an LL video A rendered as B (availability from scan time):
 | `rendered_as_other` | A ≠ B, A playable, B not liked | report; re-point with `--include-playable` |
 | `shadow_duplicate` | A ≠ B, B also liked (LM shows B twice) | **unlike shadow** if A unavailable; playable A only with `--include-playable` |
 | `dead_unrendered` | A unavailable, not rendered | report (hold — a restriction can lift) |
-| `unrendered_music` | A playable, looks like music, not rendered | report; **`relike`** with `--relike-unrendered` |
+| `unrendered_music` | A playable, looks like music, not rendered | report; **`relike`** with `--relike-unrendered`, **`relike_ytmusic`** with `--relike-via-ytmusic` |
 | `unbacked_lm_entry` | LM entry with no backing / not write-eligible | report, never act |
 | `metadata_drift` | unchanged | — |
 
@@ -83,9 +83,16 @@ For an LL video A rendered as B (availability from scan time):
 
 Expected LM: nothing removed, at most one entry added. +1 → applied; no change (one 15 s re-read first) → skipped, terminal, when every call was clean; anything removed or more than one entry added, or an unconfirmed unlike or re-like, stops the run with A liked (or reported stranded); an unlike call that errored but landed just ends `failed`. Oldest first, because re-liking moves the video to the top of both lists.
 
+**`relike_ytmusic` (A)** — 3 units (`--relike-via-ytmusic`; `unrendered_music` only)
+
+The `relike` steps, rows, LM check and outcomes, with `rate_song(A, INDIFFERENT)` / `rate_song(A, LIKE)` in place of `videos.rate`. For accounts with "Show your liked music from YouTube" off (§2.5), where a like shows only if it was made in YT Music: `rate_song(LIKE)` on a video that is already liked changes nothing, so the rating is cleared first. Three differences:
+- If the unlike reads as not landed, the re-like (still needed against a late unlike) goes through `videos.rate`: YT Music's cookies may belong to another account, which must not gain a like. The run stops, as for a `relike`.
+- If neither like is confirmed, A is liked once more with `videos.rate`, so the like isn't lost. The run still stops and the finding stays `open`: A is hidden, as before.
+- The flag plans nothing else. With the setting off a repoint ends in `B_NOT_SHOWN_STOP`, and pair actions come before relikes.
+
 **Post-action LM check (all actions).** Read the full LM before and after the action (the "after" read doubles as the next action's "before"). Expected: re-point → LM unchanged; unlike shadow → one fewer B, B still ≥ 1; `relike` → nothing removed, at most one entry added (it never counts as a restore: a failed check stops the run with A liked). If LM doesn't match (re-read once after 15 s): a repoint or unlike_shadow **re-likes A (restore)** and confirms with `getRating`, while a `relike` never restores — it stops the run with A liked (or reported stranded). If the restore can't run (quota, auth), record it as stranded (existing `stranded_unliked_video_ids` reporting). A re-point that leaves A liked after B's like may have landed (B not shown, restore, quota-rejected unlike, B's like erroring) also unlikes B (`rate(B, none)` + `getRating`, failure reported as `left_liked`). Any action needing a restore, successful or not, stops the run: the mismatch means an order-derived pair was wrong, so later pairs may be too — re-scan and re-run `compare-likes`.
 
-**Never** call `rate_song(INDIFFERENT)` or `rate_song(LIKE)` on YT Music. (Outside `sync`, `rate_song(INDIFFERENT)` is the only way to unlike a *deleted* LL video — `videos.rate` 404s on it; verified 2026-10-06. Deleted means unrendered, so there is no LM entry to revert.)
+**Never** call `rate_song(INDIFFERENT)` or `rate_song(LIKE)` on YT Music, except for `relike_ytmusic`. The rule exists because of likes shown as another video, where it duplicates or reverts entries; an `unrendered_music` A has no LM entry. (Outside `sync`, `rate_song(INDIFFERENT)` is the only way to unlike a *deleted* LL video — `videos.rate` 404s on it; verified 2026-10-06. Deleted means unrendered, so there is no LM entry to revert.)
 
 ## 5. Operational rules
 

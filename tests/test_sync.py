@@ -18,7 +18,15 @@ from likesurgeon.diagnosis import (
 from likesurgeon.models import DiagnosisItem
 from likesurgeon.sync import PlannedAction, SkipRecord, plan, resolve_video_ids, summarize
 
-from .sync_items import make_diagnosis, pair, relike, repoint, unlike_shadow, unrendered
+from .sync_items import (
+    make_diagnosis,
+    pair,
+    relike,
+    relike_ytmusic,
+    repoint,
+    unlike_shadow,
+    unrendered,
+)
 
 # ---------------------------------------------------------------------------
 # resolve_video_ids
@@ -176,7 +184,7 @@ def test_plan_drops_unrendered_music_without_the_flag(session: Session) -> None:
 def test_plan_relikes_unrendered_music_with_the_flag(session: Session) -> None:
     item = unrendered(session, make_diagnosis(session))
 
-    assert _plan(session, [item], relike_unrendered=True) == ([relike(item)], [])
+    assert _plan(session, [item], relike_kind="relike") == ([relike(item)], [])
 
 
 def test_plan_drops_finished_unrendered_items_even_with_the_flag(session: Session) -> None:
@@ -186,13 +194,13 @@ def test_plan_drops_finished_unrendered_items_even_with_the_flag(session: Sessio
         unrendered(session, diag, status="skipped"),
     ]
 
-    assert _plan(session, items, relike_unrendered=True) == ([], [])
+    assert _plan(session, items, relike_kind="relike") == ([], [])
 
 
 def test_plan_skips_unrendered_music_without_a_video_id(session: Session) -> None:
     item = unrendered(session, make_diagnosis(session), a=None)
 
-    actions, skips = _plan(session, [item], relike_unrendered=True)
+    actions, skips = _plan(session, [item], relike_kind="relike")
 
     assert actions == []
     assert [(s.item_id, s.kind) for s in skips] == [(item.id, "relike")]
@@ -205,7 +213,7 @@ def test_plan_relikes_oldest_first_after_the_pair_actions(session: Session) -> N
     t0, t1, t2 = (unrendered(session, diag, a=f"a{i}") for i in range(3))
     ll_index = {t0.source_track_id: 0, t1.source_track_id: 5, t2.source_track_id: 2}
 
-    actions, _ = _plan(session, [t0, t1, p, t2], relike_unrendered=True, ll_index=ll_index)
+    actions, _ = _plan(session, [t0, t1, p, t2], relike_kind="relike", ll_index=ll_index)
 
     assert actions == [repoint(p), relike(t1, "a1"), relike(t2, "a2"), relike(t0, "a0")]
 
@@ -217,11 +225,32 @@ def test_plan_relike_missing_from_ll_index_sorts_last(session: Session) -> None:
     actions, _ = _plan(
         session,
         [unknown, known],
-        relike_unrendered=True,
+        relike_kind="relike",
         ll_index={known.source_track_id: 1},
     )
 
     assert actions == [relike(known, "k"), relike(unknown, "u")]
+
+
+def test_plan_via_ytmusic_takes_only_unrendered_music(session: Session) -> None:
+    """Pair findings are left out without even an audit row, write-eligible or not."""
+    diag = make_diagnosis(session)
+    no_id = unrendered(session, diag, a=None)
+    newer, older = unrendered(session, diag, a="a0"), unrendered(session, diag, a="a1")
+    items = [
+        pair(session, diag, ISSUE_RELINKED),
+        pair(session, diag, ISSUE_SHADOW_DUPLICATE, confidence=0.5),
+        no_id,
+        newer,
+        older,
+        unrendered(session, diag, status="skipped"),
+    ]
+    ll_index = {newer.source_track_id: 0, older.source_track_id: 1}
+
+    actions, skips = _plan(session, items, relike_kind="relike_ytmusic", ll_index=ll_index)
+
+    assert actions == [relike_ytmusic(older, "a1"), relike_ytmusic(newer, "a0")]
+    assert [(s.item_id, s.kind) for s in skips] == [(no_id.id, "relike_ytmusic")]
 
 
 # ---------------------------------------------------------------------------
@@ -271,3 +300,11 @@ def test_summarize_counts_relikes_and_quota() -> None:
 def test_summarize_notes_like_order_only_when_relikes_are_planned() -> None:
     assert "like order" not in summarize([PlannedAction(1, "repoint", "a", "b")], [])
     assert "top of Liked videos" in summarize([PlannedAction(1, "relike", "a")], [])
+    assert "top of Liked videos" in summarize([PlannedAction(1, "relike_ytmusic", "a")], [])
+
+
+def test_summarize_counts_only_the_rating_reads_of_relikes_via_ytmusic() -> None:
+    s = summarize([PlannedAction(i, "relike_ytmusic", f"a{i}") for i in range(2)], [])
+
+    assert "\n  relike_ytmusic: 2" in s
+    assert "6 units" in s

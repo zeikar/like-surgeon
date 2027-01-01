@@ -7,6 +7,7 @@ says (docs/design/ll-lm-alignment.md §2).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 import pytest
@@ -21,11 +22,11 @@ from likesurgeon.sync_dispatch import (
     B_NOT_SHOWN_STOP,
     CANONICALIZE_STOP,
     QUOTA_REJECTED,
-    RELIKE_STOP,
     RESTORED_STOP,
     ROLLBACK_STOP,
     ExecResult,
     execute,
+    relike_stop,
 )
 from likesurgeon.sync_preflight import stranded_unliked_video_ids
 from likesurgeon.youtube_client import YouTubeWriteError
@@ -38,6 +39,7 @@ from .sync_items import (
     make_diagnosis,
     pair,
     relike,
+    relike_ytmusic,
     repoint,
     unlike_shadow,
     unrendered,
@@ -1056,13 +1058,14 @@ def _run_relike(
     session: Session,
     shown_as: str | None = "A",
     account: type[FakeAccount] = FakeAccount,
+    action: Callable[[DiagnosisItem], PlannedAction] = relike,
     **account_attrs: Any,
 ) -> tuple[DiagnosisItem, FakeAccount, ExecResult]:
     """Run one relike of ``_unrendered_a`` against an account with ``account_attrs`` set."""
     item, acct = _unrendered_a(session, shown_as, account)
     for name, value in account_attrs.items():
         setattr(acct, name, value)
-    return item, acct, execute(session, [relike(item)], [], ytm=acct, yt=acct)
+    return item, acct, execute(session, [action(item)], [], ytm=acct, yt=acct)
 
 
 def _two_unrendered(session: Session) -> tuple[DiagnosisItem, DiagnosisItem, FakeAccount]:
@@ -1130,7 +1133,7 @@ def test_a_relike_whose_like_does_not_land_leaves_a_unliked(session: Session) ->
     item, acct, res = _run_relike(session, like_does_not_land={"A"})
 
     assert res == ExecResult(
-        applied=0, failed=1, skipped=0, left_unliked=("A",), aborted=RELIKE_STOP
+        applied=0, failed=1, skipped=0, left_unliked=("A",), aborted=relike_stop("A", liked=False)
     )
     assert "A" not in acct.liked
     session.refresh(item)
@@ -1173,7 +1176,7 @@ def test_an_unconfirmed_relike_unlike_fails_and_stops_the_run(session: Session) 
     the re-like and LM check still run, then the run stops for a re-scan."""
     item, acct, res = _run_relike(session, unlike_lands_late={"A": 2})
 
-    assert res == ExecResult(applied=0, failed=1, skipped=0, aborted=RELIKE_STOP)
+    assert res == ExecResult(applied=0, failed=1, skipped=0, aborted=relike_stop("A", liked=True))
     assert acct.rate_calls == [("A", "none"), ("A", "like")]
     session.refresh(item)
     assert item.status == "open"
@@ -1199,7 +1202,7 @@ def test_a_relike_that_changes_lm_otherwise_stops_the_run(
 
     item, acct, res = _run_relike(session, account=OtherChange)
 
-    assert res == ExecResult(applied=0, failed=1, skipped=0, aborted=RELIKE_STOP)
+    assert res == ExecResult(applied=0, failed=1, skipped=0, aborted=relike_stop("A", liked=True))
     assert "A" in acct.liked
     session.refresh(item)
     assert item.status == "open"
@@ -1241,7 +1244,7 @@ def test_quota_on_the_relike_likes_still_runs_the_lm_check(session: Session) -> 
         skipped=0,
         quota_exhausted=True,
         left_unliked=("A",),
-        aborted=RELIKE_STOP,
+        aborted=relike_stop("A", liked=False),
     )
     assert _steps(session, item.id) == [
         *_RELIKED[:3],
@@ -1300,6 +1303,155 @@ def test_a_relike_unlike_that_errors_but_lands_fails_without_stopping(session: S
         ("relike_lm_check", "applied"),
     ]
     assert acct.lm_reads == 3  # baseline + one check per action
+
+
+# ---------------------------------------------------------------------------
+# execute — relike_ytmusic (YT Music hides likes made on YouTube)
+# ---------------------------------------------------------------------------
+
+
+def _run_relike_ytmusic(
+    session: Session, account: type[FakeAccount] = FakeAccount, **account_attrs: Any
+) -> tuple[DiagnosisItem, FakeAccount, ExecResult]:
+    """One relike in YT Music of an A that a YouTube re-like would leave hidden."""
+    return _run_relike(session, None, account, relike_ytmusic, **account_attrs)
+
+
+def test_relike_ytmusic_shows_a_like_youtube_relikes_leave_hidden(
+    session: Session, sleeps: list[float]
+) -> None:
+    item, acct, res = _run_relike_ytmusic(session)
+
+    assert res == ExecResult(applied=1, failed=0, skipped=0)
+    assert acct.rate_calls == []  # nothing was rated on YouTube
+    assert acct.rate_song_calls == [("A", "none"), ("A", "like")]
+    assert acct.rating_reads == ["A", "A", "A"]  # precheck, unlike, like
+    assert acct.lm == ["A", "x", "y"]
+    session.refresh(item)
+    assert item.status == "applied"
+    rows = _attempts(session, item.id)
+    assert [(r.kind, r.status) for r in rows] == [*_RELIKED, ("relike_lm_check", "applied")]
+    assert rows[1].reason == "YT Music rate_song(none) ok"
+    assert sleeps == [5, 5]
+
+
+def test_a_relike_ytmusic_like_that_errors_but_lands_is_confirmed_by_the_retry(
+    session: Session,
+) -> None:
+    class FirstLikeTimesOut(FakeAccount):
+        def rate_song(self, video_id: str, rating: str) -> None:
+            first = (video_id, rating) not in self.rate_song_calls
+            super().rate_song(video_id, rating)
+            if first and rating == "like":
+                raise UnexpectedResponseError("timed out")
+
+    _, acct, res = _run_relike_ytmusic(session, FirstLikeTimesOut)
+
+    assert res == ExecResult(applied=1, failed=0, skipped=0)
+    assert acct.rate_song_calls == [("A", "none"), ("A", "like"), ("A", "like")]
+    assert acct.rate_calls == []
+
+
+def test_a_relike_ytmusic_that_cannot_like_falls_back_to_youtube_and_stops(
+    session: Session,
+) -> None:
+    """YT Music took the unlike but refuses the like: a YouTube like keeps A
+    liked, hidden as it was, and the run stops with the finding open."""
+    item, acct, res = _run_relike_ytmusic(session, rate_song_errors={("A", "like")})
+
+    assert res == ExecResult(applied=0, failed=1, skipped=0, aborted=relike_stop("A", liked=True))
+    assert acct.rate_song_calls == [("A", "none"), ("A", "like"), ("A", "like")]
+    assert acct.rate_calls == [("A", "like")]
+    assert "A" in acct.liked and "A" not in acct.lm
+    session.refresh(item)
+    assert item.status == "open"
+    rows = _attempts(session, item.id)
+    assert [(r.kind, r.status) for r in rows] == [
+        *_RELIKED[:3],
+        ("relike_like", "failed"),
+        ("relike_like", "failed"),
+        *_RELIKED[3:],
+        ("relike_lm_check", "applied"),
+    ]
+    assert rows[3].reason == "YT Music rate_song(like): rate_song boom"
+    assert stranded_unliked_video_ids(session) == frozenset()
+
+
+def test_a_relike_ytmusic_whose_every_like_fails_leaves_a_unliked(session: Session) -> None:
+    _, acct, res = _run_relike_ytmusic(
+        session, rate_song_errors={("A", "like")}, rate_errors={("A", "like")}
+    )
+
+    assert res == ExecResult(
+        applied=0, failed=1, skipped=0, left_unliked=("A",), aborted=relike_stop("A", liked=False)
+    )
+    assert "A" not in acct.liked
+    assert stranded_unliked_video_ids(session) == {"A"}
+
+
+class _OtherAccountInYTMusic(FakeAccount):
+    """YT Music takes ratings but is signed in to another account."""
+
+    def rate_song(self, video_id: str, rating: str) -> None:
+        self.rate_song_calls.append((video_id, rating))
+
+
+@pytest.mark.parametrize(
+    ("account", "attrs"),
+    [(FakeAccount, {"rate_song_errors": {("A", "none")}}), (_OtherAccountInYTMusic, {})],
+)
+def test_a_relike_ytmusic_whose_unlike_does_not_take_never_likes_in_ytmusic(
+    session: Session, account: type[FakeAccount], attrs: dict[str, Any]
+) -> None:
+    """The like that guards against a late unlike goes to YouTube: another
+    account in YT Music must not gain one. A stays liked and hidden."""
+    item, acct, res = _run_relike_ytmusic(session, account, **attrs)
+
+    assert res == ExecResult(applied=0, failed=1, skipped=0, aborted=relike_stop("A", liked=True))
+    assert acct.rate_song_calls == [("A", "none")]
+    assert acct.rate_calls == [("A", "like")]
+    assert acct.liked == ["x", "A", "y"]
+    assert acct.lm == ["x", "y"]
+    session.refresh(item)
+    assert item.status == "open"
+    assert stranded_unliked_video_ids(session) == frozenset()
+
+
+def test_an_interrupt_during_a_relike_ytmusic_strands_a(session: Session) -> None:
+    class InterruptedLike(FakeAccount):
+        def rate_song(self, video_id: str, rating: str) -> None:
+            if rating == "like":
+                raise KeyboardInterrupt
+            super().rate_song(video_id, rating)
+
+    item, acct = _unrendered_a(session, None, InterruptedLike)
+
+    with pytest.raises(KeyboardInterrupt):
+        execute(session, [relike_ytmusic(item)], [], ytm=acct, yt=acct)
+
+    assert "A" not in acct.liked
+    assert _steps(session, item.id) == [*_RELIKED[:3], ("interrupted", "failed")]
+    assert stranded_unliked_video_ids(session) == {"A"}
+
+
+def test_quota_during_a_relike_ytmusic_reports_a_and_stops(session: Session) -> None:
+    """The ratings cost no quota but confirming them does: once it is gone, A's
+    like lands unconfirmed, so A is reported and nothing else runs."""
+    older, newer, acct = _two_unrendered(session)
+    acct.quota_after = 2  # precheck and the unlike's confirmation
+
+    res = execute(
+        session,
+        [relike_ytmusic(older, "A2"), relike_ytmusic(newer, "A1")],
+        [],
+        ytm=acct,
+        yt=acct,
+    )
+
+    assert (res.failed, res.unattempted, res.quota_exhausted) == (1, 1, True)
+    assert res.left_unliked == ("A2",)
+    assert "A2" in acct.liked
+    assert ("A1", "none") not in acct.rate_song_calls
 
 
 # ---------------------------------------------------------------------------

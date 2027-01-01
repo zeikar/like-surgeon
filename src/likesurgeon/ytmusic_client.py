@@ -16,7 +16,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ytmusicapi import YTMusic
 from ytmusicapi.exceptions import YTMusicServerError
@@ -550,6 +550,25 @@ class YTMusicClient:
         client = self._build()
         response = _read(lambda: client._send_request("account/get_setting", {}), "settings")
         return parse_shows_youtube_likes(response)
+
+    def rate_song(self, video_id: str, rating: Literal["like", "none"]) -> None:
+        """Like ``video_id`` or clear its rating in YT Music (``videos.rate``'s
+        ``like`` / ``none``). The rating is the one YouTube has, but a like made
+        here shows in Liked songs whatever ``YOUTUBE_LIKES_SETTING`` is. Liking a
+        video that is already liked changes nothing: clear it first.
+
+        For ``sync --relike-via-ytmusic`` only. Refreshes cookies like
+        ``fetch_liked_songs``; sending a rating twice is harmless. Raises
+        ``AuthFileMissingError`` or ``UnexpectedResponseError`` on failure, and
+        such a call may still have landed.
+        """
+        status: Any = "LIKE" if rating == "like" else "INDIFFERENT"
+
+        def request() -> Any:
+            client = self._build()
+            return _read(lambda: client.rate_song(video_id, status), "rating")
+
+        self._read_refreshing(request)
 
     def account_identity(self) -> str:
         """The signed-in account's channel handle, or ``<email sha256>|name``

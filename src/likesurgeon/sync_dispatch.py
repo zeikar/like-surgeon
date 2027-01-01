@@ -32,7 +32,12 @@ anything else — an entry gone, or more than one added — stops the run, as do
 an unlike that wasn't confirmed (state unclear: re-scan). An A whose re-like
 can't be confirmed is also reported in ``left_unliked``. ``restored`` is
 untouched — nothing is undone. Known limit: an unlike that lands even after
-the confirmed re-like goes undetected. ``relike_like`` and ``relike_lm_check``
+the confirmed re-like goes undetected. A ``relike_ytmusic`` is the same flow
+with the same rows, but rates through YT Music, whose likes show even when it
+hides YouTube's; if its unlike doesn't read as landed or its re-like can't be
+confirmed, A is liked on YouTube instead, so that a like isn't lost (the run
+stops: A is hidden as before).
+``relike_like`` and ``relike_lm_check``
 are not settling rows for ``stranded_unliked_video_ids``: only a
 ``relike_verify`` proves the like landed.
 
@@ -73,6 +78,7 @@ from collections import Counter
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import partial
 from typing import Literal, assert_never
 
 from sqlalchemy.orm import Session
@@ -89,6 +95,7 @@ from .ytmusic_client import (
 
 _DispatchOutcome = Literal["applied", "skipped", "failed"]
 _RateResult = Literal["ok", "error", "quota"]
+_Via = Literal["youtube", "ytmusic"]  # whose call rates a video
 _LM = Counter[str | None]
 
 _VERIFY_WAIT_SECONDS = 5
@@ -121,12 +128,24 @@ B_NOT_SHOWN_STOP = (
     "Re-scan both sources and re-run the report before applying more"
 )
 
-# ``ExecResult.aborted`` after a relike that didn't end in a known state.
-RELIKE_STOP = (
-    "a relike didn't go as planned — its unlike didn't take, its re-like couldn't be "
-    "confirmed, or YT Music liked songs changed in another way — so the lists may differ "
-    "from the diagnosis; re-scan both sources and re-run compare-likes"
-)
+
+def relike_stop(a: str, *, liked: bool) -> str:
+    """``ExecResult.aborted`` after a relike of ``a`` that didn't end in a known
+    state. Names ``a``: its finding stays open and relikes run oldest first, so
+    a video that always fails would stop every run at the same place."""
+    state = (
+        "It reads as liked on YouTube, but YT Music may not show it"
+        if liked
+        else "It may not be liked any more"
+    )
+    return (
+        f"the relike of {a} didn't go as planned — its unlike didn't take, its re-like "
+        "couldn't be confirmed, or YT Music liked songs changed in another way — so the lists "
+        f"may differ from the diagnosis. {state}. Re-scan both sources and re-run "
+        f"compare-likes; if {a} stops the next run too, leave it out with "
+        "`likesurgeon skip <id>` (ids: `likesurgeon issues --type unrendered_music`)"
+    )
+
 
 # ``ExecResult.aborted`` after a canonicalize action needed a restore (whether or not it worked).
 CANONICALIZE_STOP = (
@@ -156,7 +175,7 @@ class ExecResult:
     # Why the run stopped early: YT Music liked songs couldn't be read, an
     # action was restored (the diagnosis' pairs can't be trusted any more, or
     # for canonicalize ``CANONICALIZE_STOP``), B's like wasn't shown
-    # (``B_NOT_SHOWN_STOP``), or a relike didn't go as planned (``RELIKE_STOP``).
+    # (``B_NOT_SHOWN_STOP``), or a relike didn't go as planned (``relike_stop``).
     aborted: str | None = None
     # Videos a repoint of this run liked on YouTube (B) that stayed liked or
     # may have: the undo failed or couldn't be confirmed (A restored, A's unlike
@@ -216,7 +235,7 @@ def execute(
             outcome = run.repoint(action, before)
         elif action.kind == "unlike_shadow":
             outcome = run.unlike_shadow(action, before)
-        elif action.kind == "relike":
+        elif action.kind in ("relike", "relike_ytmusic"):
             outcome = run.relike(action, before)
         elif action.kind in ("canonical_repoint", "canonical_merge"):
             outcome = run.canonicalize(action, before)
@@ -358,8 +377,16 @@ class _SyncRun:
         didn't change, else ``failed``. A ``failed`` relike stops the run when
         A or LM may not have ended as planned — not when only the unlike call
         errored yet landed (A and LM are as planned) or the precheck couldn't
-        read A's rating (nothing was written)."""
+        read A's rating (nothing was written). A ``relike_ytmusic`` rates
+        through YT Music; ``getRating`` confirms it all the same. If its unlike
+        reads as not landed, the re-like goes to YouTube instead: it guards
+        against a late unlike just as well, and YT Music may be signed in to
+        another account, which must not gain a like."""
         item_id, a = action.item_id, action.a_video_id
+        via: _Via = "ytmusic" if action.kind == "relike_ytmusic" else "youtube"
+        like_a = partial(
+            self._relike, item_id, a, like_kind="relike_like", verify_kind="relike_verify"
+        )
 
         a_liked = self._has_rating(
             item_id, "relike_precheck", a, "like", miss="skipped", wait=False
@@ -367,15 +394,16 @@ class _SyncRun:
         if not a_liked:
             return _unconfirmed(a_liked)
         with self._interrupt_marks_a(item_id, a):
-            rated = self._rate(item_id, "relike_unlike", a, "none")
+            rated = self._rate(item_id, "relike_unlike", a, "none", via=via)
             if rated == "quota":
                 return "failed"  # nothing was sent
             unliked = self._has_rating(item_id, "relike_unlike_verify", a, "none", miss="failed")
+            if unliked is False:
+                via = "youtube"
             # Once more if unconfirmed: the unlike may have landed after the first like.
-            liked = any(
-                self._relike(item_id, a, like_kind="relike_like", verify_kind="relike_verify")
-                for _ in range(2)
-            )
+            liked = any(like_a(via=via) for _ in range(2))
+            # Last resort: a like YT Music may hide, as before, beats no like.
+            kept = liked or (via == "ytmusic" and like_a())
 
             after = self._lm_after(
                 item_id,
@@ -410,10 +438,10 @@ class _SyncRun:
                 self._record(item_id, "relike_lm_check", status, reason)
                 if not stop:
                     self.lm = after
-            if not liked:
+            if not kept:
                 self.left_unliked.append(a)
             if stop:
-                self.aborted = self.aborted or RELIKE_STOP
+                self.aborted = self.aborted or relike_stop(a, liked=kept)
             return outcome
 
     def canonicalize(self, action: PlannedAction, before: _LM) -> _DispatchOutcome:
@@ -682,6 +710,7 @@ class _SyncRun:
         *,
         like_kind: str = "restore_like",
         verify_kind: str = "restore_verify",
+        via: _Via = "youtube",
     ) -> bool:
         """``rate(A, like)`` confirmed by ``getRating`` (by default recorded as
         ``restore_like`` / ``restore_verify``).
@@ -689,7 +718,7 @@ class _SyncRun:
         Runs even after the quota ran out: the rejected call's failed row is
         what records A as stranded for later runs (``stranded_unliked_video_ids``).
         """
-        return self._rate(item_id, like_kind, a, "like") == "ok" and (
+        return self._rate(item_id, like_kind, a, "like", via=via) == "ok" and (
             self._has_rating(item_id, verify_kind, a, "like", miss="failed") is True
         )
 
@@ -718,22 +747,35 @@ class _SyncRun:
                 self.aborted = ROLLBACK_STOP
 
     def _rate(
-        self, item_id: int, kind: str, video_id: str, rating: Literal["like", "none"]
+        self,
+        item_id: int,
+        kind: str,
+        video_id: str,
+        rating: Literal["like", "none"],
+        *,
+        via: _Via = "youtube",
     ) -> _RateResult:
-        """``videos.rate``: ``ok`` on a 2xx; ``quota`` when the daily quota
-        rejected this call — nothing was sent, and the run stops after this
-        action; ``error`` otherwise, and such a call may still have landed.
+        """``videos.rate``, or YT Music's ``rate_song``: ``ok`` on a 2xx; ``quota``
+        when YouTube's daily quota rejected this call — nothing was sent, and
+        the run stops after this action; ``error`` otherwise, and such a call may
+        still have landed.
         Commits its row (and the action's rows so far) right away."""
         result: _RateResult
         try:
-            self.yt.rate_video(video_id, rating)
+            if via == "ytmusic":
+                self.ytm.rate_song(video_id, rating)
+            else:
+                self.yt.rate_video(video_id, rating)
         except YouTubeQuotaExceededError as exc:
             result, reason = "quota", f"{QUOTA_REJECTED}: {exc}"
             self.quota_exhausted = True
         except YouTubeWriteError as exc:
             result, reason = "error", str(exc)
+        except (UnexpectedResponseError, AuthFileMissingError) as exc:
+            result, reason = "error", f"YT Music rate_song({rating}): {exc}"
         else:
-            result, reason = "ok", f"rate({rating}) ok"
+            call = "YT Music rate_song" if via == "ytmusic" else "rate"
+            result, reason = "ok", f"{call}({rating}) ok"
         self._record(item_id, kind, "applied" if result == "ok" else "failed", reason)
         # On disk before any wait: even a hard kill from here on leaves a row
         # that makes the next sync refuse until a re-scan — and, after A's

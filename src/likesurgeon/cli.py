@@ -1,7 +1,8 @@
 """Typer CLI for likesurgeon.
 
 Every command only reads the providers and writes the local DB, except
-``sync`` and ``canonicalize --apply``, which write likes on YouTube, and
+``sync`` and ``canonicalize --apply``, which write likes on YouTube (``sync
+--relike-via-ytmusic``: in YT Music), and
 ``repoint-playlists --apply`` and ``canonicalize-playlists --apply``, which
 edit playlists on YouTube.
 """
@@ -42,6 +43,7 @@ from .diagnosis import (
     ISSUE_CANONICAL_VERSION,
     ISSUE_PLAYLIST_CANONICAL_VERSION,
     ISSUE_PLAYLIST_RELINKED,
+    ISSUE_UNRENDERED_MUSIC,
     PLAYLIST_CANONICAL_ISSUE_TYPES,
     PLAYLIST_ISSUE_TYPES,
     diagnosis_items,
@@ -62,6 +64,7 @@ from .snapshot import (
 )
 from .sync import (  # noqa: F401 — _TRACK_LOOKUP_BATCH_SIZE is re-exported
     _TRACK_LOOKUP_BATCH_SIZE,
+    RelikeKind,
     _video_ids_for_tracks,
     plan,
     resolve_video_ids,
@@ -181,11 +184,14 @@ _HIDDEN_LIKES_WRITE_NOTE = (
 )
 _HIDDEN_LIKES_RELIKE_NOTE = (
     " Each relike would spend its quota, move the video to the top of Liked videos and end "
-    "'skipped'."
+    "'skipped'. To keep the setting off, use --relike-via-ytmusic instead of "
+    "--relike-unrendered: it re-likes the videos in YT Music, so they can show in Liked songs."
 )
 _RESTORED_MAY_BE_HIDDEN = (
     f'A restored like doesn\'t show in YT Music while its "{YOUTUBE_LIKES_SETTING}" setting is off.'
 )
+
+_RELIKE_BY_HAND = f'by hand (in YT Music if its "{YOUTUBE_LIKES_SETTING}" setting is off)'
 
 
 def _fail(msg: str, code: int = 1) -> NoReturn:
@@ -410,7 +416,8 @@ def scan_ytmusic() -> None:
     _warn_if_youtube_likes_hidden(
         client,
         "[cyan]compare-likes[/cyan] reports the ones that look like music as unrendered_music; "
-        "turning the setting on may be all they need.",
+        "turning the setting on may be all they need, or keep it off and use "
+        "[cyan]sync --relike-via-ytmusic[/cyan].",
     )
 
 
@@ -1388,7 +1395,8 @@ def _warn_stranded(session) -> None:
             f"[bold red]{len(stranded)} video(s) an earlier run unliked on YouTube "
             "without confirming the result:[/bold red] "
             f"{', '.join(stranded)}. For each, check whether the song is still in your "
-            "YT Music Liked songs; if it isn't, re-like that original YouTube video by hand."
+            "YT Music Liked songs; if it isn't, re-like that original YouTube video "
+            f"{_RELIKE_BY_HAND}."
         )
 
 
@@ -1399,7 +1407,7 @@ def _print_left_behind(result) -> None:
             "[bold red]These videos were unliked on YouTube and re-liking them failed, so "
             "they may be liked nowhere right now:[/bold red] "
             + ", ".join(result.left_unliked)
-            + "\nRe-like them on YouTube by hand."
+            + f"\nRe-like them on YouTube {_RELIKE_BY_HAND}."
         )
     if result.left_liked:
         console.print(
@@ -1973,6 +1981,19 @@ def sync(
             ),
         ),
     ] = False,
+    relike_via_ytmusic: Annotated[
+        bool,
+        typer.Option(
+            "--relike-via-ytmusic/--no-relike-via-ytmusic",
+            help=(
+                "Only un-like and re-like each unrendered_music video, like "
+                "--relike-unrendered but in YT Music itself, so it shows even while the "
+                f'"{YOUTUBE_LIKES_SETTING}" setting is off (3 units each). Off by default, '
+                "and every other finding is left for a run without it, as are skipped ones "
+                "(`likesurgeon unskip`)."
+            ),
+        ),
+    ] = False,
     limit: Annotated[
         int | None,
         typer.Option(
@@ -1985,8 +2006,18 @@ def sync(
         ),
     ] = None,
 ) -> None:
-    """Apply the latest diagnosis's write-eligible findings on YouTube."""
+    """Apply the latest diagnosis's write-eligible findings on YouTube (in YT Music
+    with --relike-via-ytmusic)."""
     from datetime import UTC, datetime
+
+    relike_kind: RelikeKind | None = "relike" if relike_unrendered else None
+    if relike_via_ytmusic:
+        if relike_unrendered or include_playable:
+            _fail(
+                "--relike-via-ytmusic only re-likes unrendered_music findings; run it without "
+                "--relike-unrendered and --include-playable."
+            )
+        relike_kind = "relike_ytmusic"
 
     cfg, factory = _bootstrap()
     with session_scope(factory) as session:
@@ -2010,7 +2041,7 @@ def sync(
             resolve_video_ids(session, items),
             {it.track_id: it.is_available for it in ll},
             include_playable=include_playable,
-            relike_unrendered=relike_unrendered,
+            relike_kind=relike_kind,
             ll_index={it.track_id: it.position for it in ll},
         )
         if limit is not None and limit < len(actions):
@@ -2020,6 +2051,17 @@ def sync(
             )
             actions = actions[:limit]
         console.print(summarize(actions, skips))
+        if relike_kind == "relike_ytmusic" and (
+            left_out := sum(
+                it.issue_type == ISSUE_UNRENDERED_MUSIC and it.status == "skipped" for it in items
+            )
+        ):
+            console.print(
+                f"[yellow]{left_out} unrendered_music finding(s) marked 'skipped' are left "
+                "out.[/yellow] --relike-unrendered marks a video that way when YT Music still "
+                "doesn't show it; re-open those with [cyan]likesurgeon unskip <id>[/cyan] (ids: "
+                "[cyan]likesurgeon issues --type unrendered_music[/cyan])."
+            )
         for warning in diagnosis_staleness(session, diag, now=datetime.now(UTC)):
             console.print(f"[yellow]⚠ Stale diagnosis:[/yellow] {warning}")
         _warn_stranded(session)
@@ -2060,10 +2102,12 @@ def sync(
             except (AuthFileMissingError, UnexpectedResponseError) as e:
                 console.print(f"[yellow]YouTube Music auth check failed:[/yellow] {escape(str(e))}")
                 raise typer.Exit(1) from e
-            relikes = any(a.kind == "relike" for a in actions)
-            _warn_if_youtube_likes_hidden(
-                ytm, _HIDDEN_LIKES_WRITE_NOTE + (_HIDDEN_LIKES_RELIKE_NOTE if relikes else "")
-            )
+            # Relikes made in YT Music show with the setting off: nothing to warn about.
+            if any(a.kind != "relike_ytmusic" for a in actions):
+                relikes = any(a.kind == "relike" for a in actions)
+                _warn_if_youtube_likes_hidden(
+                    ytm, _HIDDEN_LIKES_WRITE_NOTE + (_HIDDEN_LIKES_RELIKE_NOTE if relikes else "")
+                )
 
         if not yes and not typer.confirm("Proceed?", default=False):
             raise typer.Abort()

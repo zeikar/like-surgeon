@@ -10,6 +10,8 @@ finding (a like YT Music doesn't show) can become a third, ``relike``:
   * ``unlike_shadow`` (B is already liked): confirm B is liked, unlike A,
     confirm.
   * ``relike``: unlike A and like it again, so YT Music picks it up.
+  * ``relike_ytmusic``: the same through YT Music's own rating call, which shows
+    A even when YT Music hides likes made on YouTube.
 """
 
 from __future__ import annotations
@@ -34,9 +36,13 @@ ActionKind = Literal[
     "repoint",
     "unlike_shadow",
     "relike",
+    "relike_ytmusic",
     "canonical_repoint",
     "canonical_merge",
 ]
+
+# The opt-in ways to act on ``unrendered_music``.
+RelikeKind = Literal["relike", "relike_ytmusic"]
 
 _TRACK_LOOKUP_BATCH_SIZE = 500
 
@@ -82,7 +88,7 @@ def resolve_video_ids(session: Session, items: list[DiagnosisItem]) -> dict[int,
 class PlannedAction:
     """A = the YouTube video to unlike; B = the YT Music track to keep —
     liked first by ``repoint``, confirmed already liked by ``unlike_shadow``.
-    ``None`` for ``relike``, which has no B."""
+    ``None`` for ``relike`` / ``relike_ytmusic``, which have no B."""
 
     item_id: int
     kind: ActionKind
@@ -110,7 +116,7 @@ def plan(
     availability: dict[int, bool | None],
     *,
     include_playable: bool = False,
-    relike_unrendered: bool = False,
+    relike_kind: RelikeKind | None = None,
     ll_index: dict[int, int] | None = None,
 ) -> tuple[list[PlannedAction], list[SkipRecord]]:
     """Map pair findings to actions / skips. Pure — no I/O, no client calls.
@@ -129,11 +135,16 @@ def plan(
     Pairs that aren't write-eligible, are opted out, or lack a video id
     become ``SkipRecord``s.
 
-    ``unrendered_music`` → ``relike`` only with ``relike_unrendered``; without
-    it they are dropped silently. ``ll_index`` maps A's track id to its LL
+    ``unrendered_music`` → ``relike_kind``; without one they are dropped
+    silently. ``ll_index`` maps A's track id to its LL
     position (0 = newest). Relikes follow the pair actions, highest position
     first: a re-like moves the video to the top of both lists, so doing the
     oldest first keeps their relative order. Missing positions go last.
+
+    With ``relike_ytmusic`` nothing else is planned: pair findings are dropped
+    silently. It is for accounts where YT Music hides likes made on YouTube, and
+    there a repoint stops the run (B never shows) before any relike would get
+    its turn.
     """
     actions: list[PlannedAction] = []
     skips: list[SkipRecord] = []
@@ -144,16 +155,16 @@ def plan(
         if item.status in ("applied", "skipped"):
             continue
         if item.issue_type == ISSUE_UNRENDERED_MUSIC:
-            if not relike_unrendered:
+            if relike_kind is None:
                 continue
             a = _video_id_for(video_ids, item.source_track_id)
             if a is None:
-                skips.append(SkipRecord(item.id, "relike", "no video_id for A (YouTube video)"))
+                skips.append(SkipRecord(item.id, relike_kind, "no video_id for A (YouTube video)"))
             else:
                 position = positions.get(item.source_track_id, -1)
-                relikes.append((position, PlannedAction(item.id, "relike", a_video_id=a)))
+                relikes.append((position, PlannedAction(item.id, relike_kind, a_video_id=a)))
             continue
-        if item.issue_type not in PAIR_ISSUE_TYPES:
+        if relike_kind == "relike_ytmusic" or item.issue_type not in PAIR_ISSUE_TYPES:
             continue
         kind: ActionKind = (
             "unlike_shadow" if item.issue_type == ISSUE_SHADOW_DUPLICATE else "repoint"
@@ -200,7 +211,7 @@ def _video_id_for(video_ids: dict[int, str], track_id: int | None) -> str | None
     return video_ids.get(track_id)
 
 
-_ACTION_KINDS: tuple[ActionKind, ...] = ("repoint", "unlike_shadow", "relike")
+_ACTION_KINDS: tuple[ActionKind, ...] = ("repoint", "unlike_shadow", "relike", "relike_ytmusic")
 
 # YouTube quota: ``videos.rate`` = 50 units, ``videos.getRating`` = 1. A
 # restore (re-like + getRating = 51) only runs after a failed LM check, so it
@@ -214,6 +225,9 @@ QUOTA_COST: dict[ActionKind, int] = {
     "unlike_shadow": 53,
     # getRating A + unlike A + getRating A + like A + getRating A
     "relike": 103,
+    # getRating A three times; the ratings go through YT Music, which costs no quota
+    # (the YouTube like that replaces a failed one, ~51, isn't in the estimate)
+    "relike_ytmusic": 3,
     # canonicalize runs the same call sequences as repoint / unlike_shadow
     "canonical_repoint": 104,
     "canonical_merge": 53,
@@ -230,7 +244,7 @@ def summarize(actions: list[PlannedAction], skips: list[SkipRecord]) -> str:
     lines += [f"  {kind}: {by_action[kind]}" for kind in _ACTION_KINDS]
     lines.append(f"  skipped: {len(skips)}")
     lines += [f"    {kind}: {by_skip[kind]}" for kind in _ACTION_KINDS if by_skip[kind]]
-    if by_action["relike"]:
+    if by_action["relike"] or by_action["relike_ytmusic"]:
         lines.append(
             "  note: each relike moves that video to the top of Liked videos and Liked songs"
         )
